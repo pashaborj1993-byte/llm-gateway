@@ -1,14 +1,112 @@
 # llm-gateway
 
+[![CI](https://github.com/pashaborj1993-byte/llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/pashaborj1993-byte/llm-gateway/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
+
 An LLM gateway with fallback routing, per-team budgets and rate limits.
 
 Every AI request from your apps goes through one OpenAI-compatible endpoint. The gateway
 picks a provider (OpenAI, Anthropic, or free local models through Ollama), switches to the
 next one when a provider fails, and tracks what each team spends.
 
-> **Status:** milestones 1 to 5 of 6 are done: the OpenAI-compatible API with streaming,
-> five providers, fallback routing with circuit breakers, team API keys with Redis rate
-> limits and budgets, Prometheus, Grafana and OpenTelemetry, and measured load-test results.
+**Highlights**
+
+- **One API for every model.** OpenAI-compatible `/v1/chat/completions` with streaming, so
+  any OpenAI SDK works unchanged. Behind it: OpenAI, Anthropic, Ollama (free local models),
+  plus `mock` and `chaos` providers for tests and demos.
+- **Fallback routing.** Retries with jittered backoff, per-provider circuit breakers, a
+  first-token timeout for streams, and one deadline per request. Measured: zero failed
+  requests at 1,000 req/s with the primary provider down.
+- **Per-team keys, rate limits and budgets.** Hashed API keys; requests per minute, tokens
+  per minute and a monthly dollar budget, all checked in one atomic Redis Lua call that any
+  number of gateway copies can share.
+- **Observability.** Prometheus metrics (including the time the gateway itself adds), a
+  ready-made Grafana dashboard, alert rules and OpenTelemetry traces with one span per
+  provider attempt.
+- **Fast.** One CPU core serves 1,000 req/s with 0 errors and under 5 ms p99 overhead.
+  [Results and method](#performance).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients
+        A1[App / service<br/>OpenAI SDK]
+        A2[Another team]
+    end
+
+    LB[Load balancer]
+
+    subgraph GW["llm-gateway (stateless, scale out)"]
+        direction TB
+        AUTH[API key check<br/>teams.yaml]
+        LIM[Rate limits + budget<br/>1 Lua call]
+        RT[Fallback router<br/>retries · circuit breakers · deadlines]
+        AUTH --> LIM --> RT
+    end
+
+    R[(Redis<br/>token buckets · spend)]
+
+    subgraph Providers
+        P1[OpenAI]
+        P2[Anthropic]
+        P3[Ollama<br/>local models]
+    end
+
+    subgraph Observability
+        PR[Prometheus] --> GF[Grafana]
+        JG[Jaeger]
+    end
+
+    A1 & A2 --> LB --> GW
+    LIM <--> R
+    RT -->|1st choice| P1
+    RT -.->|on failure| P2
+    RT -.->|last resort| P3
+    PR -->|scrapes /metrics| GW
+    GW -->|OTLP traces| JG
+```
+
+**One request, start to finish**
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant G as Gateway
+    participant R as Redis
+    participant P1 as Provider 1
+    participant P2 as Provider 2
+
+    C->>G: POST /v1/chat/completions (Bearer gw-...)
+    G->>G: hash key, find team
+    G->>R: ADMIT script: requests, tokens, budget
+    R-->>G: allowed, remaining
+    alt circuit for Provider 1 closed
+        G->>P1: request (timeout)
+        P1--xG: 503
+        G->>P1: retry after jittered backoff
+        P1--xG: 503 (circuit counts failures)
+    end
+    G->>P2: request with P2's default model
+    P2-->>G: answer + token usage
+    G-->>C: 200 + X-Gateway-Provider: P2, X-Gateway-Fallback: true
+    G-)R: RECORD script: tokens used, cost (after the response)
+```
+
+**Design choices**
+
+| Choice | Why |
+|---|---|
+| OpenAI-compatible API | Teams switch by changing a base URL; no new SDK |
+| No per-request state in the process | Any copy can serve any request, so scaling out is just adding copies |
+| One Lua script per check | Atomic across copies, one round trip, Redis's clock instead of each host's |
+| Tokens charged after the answer | The real count is only known then; the bucket may go into debt and block the next call |
+| Circuit breakers per instance | No Redis call on the hot path; each copy learns about an outage within a few requests |
+| No fallback on 400 | A bad request fails everywhere; trying more providers only wastes time and money |
+| Streams fail over until the first token | After that the client already has part of an answer |
+| Fail open if Redis is down (configurable) | A limiter outage shouldn't take down every AI feature |
+| Keys stored as SHA-256 hashes | A leaked config file leaks no usable keys |
 
 ## Quickstart
 
@@ -291,6 +389,23 @@ ruff check . && ruff format --check .
 uvicorn --factory gateway.main:app_factory --reload --port 8080
 ```
 
+## Project layout
+
+```
+gateway/
+  main.py          FastAPI app: auth, limits, routing, streaming, metrics
+  router.py        fallback router (plans, retries, deadlines, stream failover)
+  breaker.py       circuit breaker
+  limits.py        Redis Lua scripts for rate limits and budgets
+  teams.py         teams, hashed keys, price table
+  metrics.py       Prometheus metrics
+  tracing.py       OpenTelemetry setup
+  providers/       openai, anthropic, ollama, mock, chaos
+tests/             pytest suite (fakeredis locally, real Redis in CI)
+loadtest/          k6 scripts and the overhead reader
+deploy/            Prometheus config, alert rules, Grafana dashboard
+```
+
 ## Roadmap
 
 - [x] OpenAI-compatible API with streaming, mock and Ollama providers, CI
@@ -298,7 +413,10 @@ uvicorn --factory gateway.main:app_factory --reload --port 8080
 - [x] Team API keys, Redis token-bucket rate limits, token and dollar budgets
 - [x] Prometheus metrics, OpenTelemetry tracing, Grafana dashboard, alert rules
 - [x] k6 load tests with measured throughput, p99 overhead and failover time
-- [ ] Architecture diagram and design notes
+- [x] Architecture diagram and design notes
+
+Ideas for later: semantic response caching, per-team model allow-lists, cost-based routing
+(cheapest healthy provider first), and a Helm chart.
 
 ## License
 
