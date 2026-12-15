@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     redis_timeout_ms: float = 50.0
     rate_limit_fail_open: bool = True  # if Redis is down, let requests through
 
+    # Python GC thresholds (gen0, gen1, gen2). Higher gen0 means fewer, cheaper pauses.
+    gc_thresholds: tuple[int, int, int] = (50_000, 20, 20)
+
     # Mock and chaos providers (no API keys needed)
     mock_latency_ms: float = 0.0
     chaos_mode: str = "error"  # "error" or "hang"

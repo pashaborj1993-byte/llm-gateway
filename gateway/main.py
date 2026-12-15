@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import logging
 import time
@@ -126,6 +127,11 @@ def create_app(
         if app.state.teams is None:
             log.warning("No GATEWAY_TEAMS_FILE: API keys, rate limits and budgets are OFF")
         app.state.background = set()
+        # Long-lived objects created at startup never need collecting: move them out of the
+        # GC's view and collect less often, which cuts GC pauses from the latency tail.
+        gc.collect()
+        gc.freeze()
+        gc.set_threshold(*settings.gc_thresholds)
         yield
         if app.state.background:
             await asyncio.gather(*app.state.background, return_exceptions=True)
@@ -301,7 +307,12 @@ def create_app(
         observe(team, trace, 200, False, started)
         count_tokens(team, resp.provider, resp.usage)
         spawn(request, record_usage(request, team, resp.model, resp.usage))
-        return JSONResponse(resp.model_dump(), headers={**trace_headers(trace), **lim_h})
+        # Serialise with pydantic-core (Rust) directly instead of dict -> json.dumps.
+        return Response(
+            resp.model_dump_json(),
+            media_type="application/json",
+            headers={**trace_headers(trace), **lim_h},
+        )
 
     async def _sse_body(
         request: Request,

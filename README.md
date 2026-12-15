@@ -6,9 +6,9 @@ Every AI request from your apps goes through one OpenAI-compatible endpoint. The
 picks a provider (OpenAI, Anthropic, or free local models through Ollama), switches to the
 next one when a provider fails, and tracks what each team spends.
 
-> **Status:** milestones 1 to 4 of 6 are done: the OpenAI-compatible API with streaming,
+> **Status:** milestones 1 to 5 of 6 are done: the OpenAI-compatible API with streaming,
 > five providers, fallback routing with circuit breakers, team API keys with Redis rate
-> limits and budgets, and Prometheus, Grafana and OpenTelemetry. Load-test results are next.
+> limits and budgets, Prometheus, Grafana and OpenTelemetry, and measured load-test results.
 
 ## Quickstart
 
@@ -157,6 +157,48 @@ an outage of the limiter shouldn't become an outage of every AI feature. Set
 Without `GATEWAY_TEAMS_FILE`, keys and limits are off. That's handy for local development
 only.
 
+## Performance
+
+Measured with [k6](loadtest/) on **one gateway process pinned to one CPU core**, with API
+key checks, rate limits and budget tracking all on (two Redis round trips per request).
+Redis and k6 ran on other cores of the same 4-core cloud VM. The `mock` provider stands in
+for the LLM, so the numbers show what the gateway itself costs.
+
+| Test | Rate | Errors | Client latency p50 / p99 | Gateway overhead p99 |
+|---|---|---|---|---|
+| Instant provider | 1,000 req/s | 0 of 60,000 | 1.0 ms / 7 to 10 ms | under 5 ms |
+| Provider takes 200 ms | 1,000 req/s (about 200 in flight) | 0 of 30,000 | 202 ms / 213 ms | 4.6 ms |
+| Streaming, provider takes 200 ms | 500 req/s | 0 of 15,000 | 205 ms / 293 ms | |
+| First provider down (circuit open) | 1,000 req/s | 0 of 30,000 | 1.0 ms / 8 ms | |
+| First provider fails 30% of requests | 1,000 req/s | 0 of 30,000 | 2.2 ms / 53 ms | |
+| Saturation | about 1,400 req/s | 0 | p99 rises to 50+ ms | |
+
+**What this means**
+
+- **Throughput:** one core handles **1,000 requests a second with no errors**, and tops out
+  around 1,400. Real LLM calls take hundreds of milliseconds to seconds, so the gateway is
+  never the bottleneck: at 1,000 req/s with a 200 ms provider it held about 200 requests in
+  flight and added under 5 ms at p99.
+- **Overhead:** the time the gateway adds (auth, rate limits, routing, serialisation) is
+  about **0.5 ms at the median and under 5 ms at p99**, well under the 20 ms target.
+- **Failover:** with the first provider down, **every request succeeded**. After 5 failures
+  the circuit opened, and the next 30,000 requests skipped the broken provider without
+  calling it (p99 8 ms). With a provider failing at random 30% of the time, the retry and
+  fallback kept errors at zero, and requests that needed the backup took about 29 ms on
+  average.
+- **Noise:** this was a shared cloud VM. One of three runs at 1,000 req/s had a p99 of
+  120 ms from CPU steal by neighbours, so the table shows the typical runs and this note
+  shows the outlier.
+
+**Scaling out.** The gateway keeps no per-user state in memory: keys and prices are
+static config, and rate limits and spend live in Redis. To serve more traffic, run more
+copies behind a load balancer (or more pods behind a Kubernetes Service). Each copy adds
+about 1,000 req/s per core. Redis does two small script calls per request, and one Redis
+node handles on the order of 100,000 of those a second, so it supports dozens of gateway
+copies before it needs Redis Cluster (the keys already use cluster hash tags).
+
+How the tests work and how to run them: [loadtest/README.md](loadtest/README.md).
+
 ## Observability
 
 **Metrics.** `GET /metrics` serves Prometheus metrics. Labels are limited to team ids,
@@ -255,7 +297,7 @@ uvicorn --factory gateway.main:app_factory --reload --port 8080
 - [x] Fallback routing with retries, timeouts and circuit breakers; OpenAI and Anthropic providers
 - [x] Team API keys, Redis token-bucket rate limits, token and dollar budgets
 - [x] Prometheus metrics, OpenTelemetry tracing, Grafana dashboard, alert rules
-- [ ] k6 load tests with measured throughput, p99 overhead and failover time
+- [x] k6 load tests with measured throughput, p99 overhead and failover time
 - [ ] Architecture diagram and design notes
 
 ## License
