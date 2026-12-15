@@ -11,7 +11,9 @@ async def test_healthz(client):
 
 async def test_providers_listed(client):
     r = await client.get("/v1/providers")
-    assert r.json() == {"providers": ["mock"]}
+    assert r.json() == {
+        "providers": [{"name": "mock", "default_model": "mock-1", "circuit": "closed"}]
+    }
 
 
 async def test_chat_completion_shape(client):

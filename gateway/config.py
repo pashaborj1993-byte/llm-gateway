@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Annotated
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -12,12 +12,32 @@ class Settings(BaseSettings):
 
     # Provider chain, tried in order. Comma-separated in the env var.
     providers: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["mock"])
-    request_timeout_s: float = 30.0
 
+    # Routing and failover
+    request_timeout_s: float = 30.0  # one non-streaming attempt
+    first_token_timeout_s: float = 5.0  # streaming: time allowed until the first token
+    total_timeout_s: float = 60.0  # whole request, all attempts included
+    connect_timeout_s: float = 0.5  # TCP/TLS connect; low so dead hosts fail over fast
+    retries_per_provider: int = Field(default=1, ge=0)
+    retry_backoff_ms: float = 50.0
+    breaker_failure_threshold: int = Field(default=5, ge=1)
+    breaker_cooldown_s: float = 30.0
+
+    # Mock and chaos providers (no API keys needed)
     mock_latency_ms: float = 0.0
+    chaos_mode: str = "error"  # "error" or "hang"
+    chaos_fail_rate: float = Field(default=1.0, ge=0, le=1)
 
     ollama_base_url: str = "http://localhost:11434"
     ollama_default_model: str = "llama3.2:1b"
+
+    openai_api_key: SecretStr | None = None
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_default_model: str = "gpt-5-mini"
+
+    anthropic_api_key: SecretStr | None = None
+    anthropic_base_url: str = "https://api.anthropic.com/v1"
+    anthropic_default_model: str = "claude-haiku-5-5"
 
     @field_validator("providers", mode="before")
     @classmethod

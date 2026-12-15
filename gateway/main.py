@@ -10,22 +10,36 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from gateway import __version__
 from gateway.config import Settings, get_settings
 from gateway.providers import Provider, ProviderError, build_providers
-from gateway.schemas import (
-    ChatCompletionRequest,
-    ChatCompletionResponse,
-    StreamChunk,
-    new_completion_id,
-)
+from gateway.router import NoProviderAvailable, RequestRejected, Router, RouteTrace
+from gateway.schemas import ChatCompletionRequest, StreamChunk, new_completion_id
 
 log = logging.getLogger("gateway")
 
 
-def openai_error(status: int, message: str, err_type: str, code: str | None = None) -> JSONResponse:
+def openai_error(
+    status: int,
+    message: str,
+    err_type: str,
+    code: str | None = None,
+    headers: dict[str, str] | None = None,
+    **extra,
+) -> JSONResponse:
     """Errors use the OpenAI error shape so existing SDKs can parse them."""
     return JSONResponse(
         status_code=status,
-        content={"error": {"message": message, "type": err_type, "code": code}},
+        content={"error": {"message": message, "type": err_type, "code": code, **extra}},
+        headers=headers,
     )
+
+
+def trace_headers(trace: RouteTrace) -> dict[str, str]:
+    h = {
+        "X-Gateway-Attempts": str(len(trace.attempts)),
+        "X-Gateway-Fallback": str(trace.fell_back).lower(),
+    }
+    if trace.served_by:
+        h["X-Gateway-Provider"] = trace.served_by
+    return h
 
 
 def sse(chunk: StreamChunk, *, completion_id: str, model: str, provider: str) -> str:
@@ -54,9 +68,10 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.providers = providers if providers is not None else build_providers(settings)
+        chain = providers if providers is not None else build_providers(settings)
+        app.state.router = Router(chain, settings)
         yield
-        for p in app.state.providers:
+        for p in chain:
             await p.aclose()
 
     app = FastAPI(title="LLM Gateway", version=__version__, lifespan=lifespan)
@@ -76,37 +91,60 @@ def create_app(
 
     @app.get("/v1/providers")
     async def list_providers(request: Request) -> dict:
-        return {"providers": [p.name for p in request.app.state.providers]}
+        """The provider chain in order, with each circuit breaker's state."""
+        return {"providers": request.app.state.router.status()}
+
+    def _failure(exc: NoProviderAvailable | RequestRejected) -> JSONResponse:
+        attempts = [a.__dict__ for a in exc.trace.attempts]
+        if isinstance(exc, RequestRejected):
+            return openai_error(
+                exc.error.status or 400,
+                str(exc.error),
+                "invalid_request_error",
+                "rejected_by_provider",
+                trace_headers(exc.trace),
+                attempts=attempts,
+            )
+        all_open = all(a.outcome == "skipped_open_circuit" for a in exc.trace.attempts)
+        return openai_error(
+            503 if all_open else 502,
+            "No provider could serve this request",
+            "upstream_error",
+            "all_circuits_open" if all_open else "all_providers_failed",
+            trace_headers(exc.trace),
+            attempts=attempts,
+        )
 
     @app.post("/v1/chat/completions", response_model=None)
-    async def chat_completions(
-        body: ChatCompletionRequest, request: Request
-    ) -> ChatCompletionResponse | StreamingResponse | JSONResponse:
-        # Milestone 1: the first provider in the chain serves the request.
-        # Milestone 2 replaces this with the fallback router.
-        provider: Provider = request.app.state.providers[0]
+    async def chat_completions(body: ChatCompletionRequest, request: Request):
+        router: Router = request.app.state.router
 
         if body.stream:
+            try:
+                chunks, trace = await router.stream(body)
+            except (NoProviderAvailable, RequestRejected) as exc:
+                return _failure(exc)
             return StreamingResponse(
-                _stream(provider, body),
+                _sse_body(chunks, body.model, trace.served_by or ""),
                 media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Gateway-Provider": provider.name},
+                headers={"Cache-Control": "no-cache", **trace_headers(trace)},
             )
 
         try:
-            resp = await provider.complete(body)
-        except ProviderError as exc:
-            log.warning("provider failed: %s", exc)
-            return openai_error(502, str(exc), "upstream_error", "provider_failed")
-        return resp
+            resp, trace = await router.complete(body)
+        except (NoProviderAvailable, RequestRejected) as exc:
+            return _failure(exc)
+        return JSONResponse(resp.model_dump(), headers=trace_headers(trace))
 
-    async def _stream(provider: Provider, body: ChatCompletionRequest) -> AsyncIterator[str]:
+    async def _sse_body(
+        chunks: AsyncIterator[StreamChunk], model: str, provider: str
+    ) -> AsyncIterator[str]:
         cid = new_completion_id()
         try:
-            async for chunk in provider.stream(body):
-                yield sse(chunk, completion_id=cid, model=body.model, provider=provider.name)
+            async for chunk in chunks:
+                yield sse(chunk, completion_id=cid, model=model, provider=provider)
         except ProviderError as exc:
-            # Headers are already sent, so report the failure inside the stream.
+            # Headers and part of the answer are already sent, so report it inside the stream.
             log.warning("provider failed mid-stream: %s", exc)
             err = {"error": {"message": str(exc), "type": "upstream_error"}}
             yield f"data: {json.dumps(err)}\n\n"

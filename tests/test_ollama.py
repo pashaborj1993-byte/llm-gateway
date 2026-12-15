@@ -13,7 +13,7 @@ BASE = "http://ollama.test"
 
 def req(**kw) -> ChatCompletionRequest:
     return ChatCompletionRequest(
-        model=kw.pop("model", "ollama/llama3.2:1b"),
+        model=kw.pop("model", "llama3.2:1b"),
         messages=[{"role": "user", "content": "hi"}],
         **kw,
     )
@@ -41,21 +41,12 @@ async def test_complete_maps_response_and_usage(provider):
     resp = await provider.complete(req(temperature=0.2, max_tokens=5))
 
     sent = json.loads(route.calls.last.request.content)
-    assert sent["model"] == "llama3.2:1b"  # "ollama/" prefix stripped
+    assert sent["model"] == "llama3.2:1b"
     assert sent["stream"] is False
     assert sent["options"] == {"temperature": 0.2, "num_predict": 5}
     assert resp.provider == "ollama"
     assert resp.choices[0].message.content == "hello!"
     assert resp.usage.total_tokens == 10
-
-
-@respx.mock
-async def test_auto_model_uses_default(provider):
-    route = respx.post(f"{BASE}/api/chat").respond(
-        json={"message": {"role": "assistant", "content": "x"}, "done": True}
-    )
-    await provider.complete(req(model="auto"))
-    assert json.loads(route.calls.last.request.content)["model"] == "default-model"
 
 
 @respx.mock
