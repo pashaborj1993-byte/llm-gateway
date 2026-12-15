@@ -4,9 +4,26 @@ services:
     ports: ["8080:8080"]
     environment:
       GATEWAY_PROVIDERS: ${GATEWAY_PROVIDERS:-mock}
+      GATEWAY_TEAMS_FILE: /config/teams.yaml
+      GATEWAY_REDIS_URL: redis://redis:6379/0
       GATEWAY_OLLAMA_BASE_URL: http://ollama:11434
       GATEWAY_OPENAI_API_KEY: ${GATEWAY_OPENAI_API_KEY:-}
       GATEWAY_ANTHROPIC_API_KEY: ${GATEWAY_ANTHROPIC_API_KEY:-}
+    volumes:
+      - ${TEAMS_FILE:-./teams.example.yaml}:/config/teams.yaml:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "60", "1000", "--appendonly", "yes"]
+    volumes: ["redis:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
 
   # Optional: free local models. Start with `docker compose --profile ollama up`,
   # then `docker compose exec ollama ollama pull llama3.2:1b`.
@@ -16,4 +33,5 @@ services:
     volumes: ["ollama:/root/.ollama"]
 
 volumes:
+  redis:
   ollama:

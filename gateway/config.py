@@ -23,6 +23,12 @@ class Settings(BaseSettings):
     breaker_failure_threshold: int = Field(default=5, ge=1)
     breaker_cooldown_s: float = 30.0
 
+    # Teams, API keys, rate limits and budgets. Without a teams file, auth is off (dev mode).
+    teams_file: str | None = None
+    redis_url: str = "redis://localhost:6379/0"
+    redis_timeout_ms: float = 50.0
+    rate_limit_fail_open: bool = True  # if Redis is down, let requests through
+
     # Mock and chaos providers (no API keys needed)
     mock_latency_ms: float = 0.0
     chaos_mode: str = "error"  # "error" or "hang"

@@ -1,0 +1,96 @@
+"""Limiter tests. They run against a real Redis when REDIS_URL is set (as in CI),
+otherwise against fakeredis, which runs the same Lua scripts in-process."""
+
+import asyncio
+import os
+import uuid
+
+import fakeredis
+import pytest
+from redis.asyncio import Redis
+
+from gateway.limits import RedisLimiter, make_redis
+from gateway.teams import Limits, Team, hash_key
+
+REDIS_URL = os.environ.get("REDIS_URL")
+
+
+@pytest.fixture
+async def redis():
+    if REDIS_URL:
+        r = make_redis(REDIS_URL, timeout_s=2)
+    else:
+        r = fakeredis.FakeAsyncRedis()
+    yield r
+    await r.aclose()
+
+
+def team(**limits) -> Team:
+    # A unique id per test, so tests sharing a real Redis don't see each other's buckets.
+    return Team(
+        id=f"t-{uuid.uuid4().hex[:8]}",
+        key_hashes=[hash_key(uuid.uuid4().hex)],
+        limits=Limits(**limits),
+    )
+
+
+async def test_request_bucket_allows_burst_then_blocks(redis):
+    lim = RedisLimiter(redis)
+    t = team(requests_per_minute=60, burst=3)
+    results = [await lim.admit(t) for _ in range(4)]
+    assert [d.allowed for d in results] == [True, True, True, False]
+    assert results[2].requests_remaining == 0
+    blocked = results[3]
+    assert blocked.reason == "requests"
+    assert 0 < blocked.retry_after_s <= 1.0  # 1 request per second refill
+
+
+async def test_bucket_refills_over_time(redis):
+    lim = RedisLimiter(redis)
+    t = team(requests_per_minute=600, burst=1)  # 10 per second
+    assert (await lim.admit(t)).allowed
+    assert not (await lim.admit(t)).allowed
+    await asyncio.sleep(0.15)
+    assert (await lim.admit(t)).allowed
+
+
+async def test_token_debt_blocks_until_refilled(redis):
+    lim = RedisLimiter(redis)
+    t = team(tokens_per_minute=600)  # 10 tokens per second
+    assert (await lim.admit(t)).allowed
+    await lim.record(t, tokens=700, cost_usd=0)  # more than the whole bucket
+    d = await lim.admit(t)
+    assert not d.allowed and d.reason == "tokens"
+    assert d.retry_after_s > 1
+
+
+async def test_budget_blocks_once_spent(redis):
+    lim = RedisLimiter(redis)
+    t = team(monthly_budget_usd=0.01)
+    assert (await lim.admit(t)).allowed
+    await lim.record(t, tokens=10, cost_usd=0.004)
+    await lim.record(t, tokens=10, cost_usd=0.006)
+    assert await lim.spent_usd(t) == pytest.approx(0.01)
+    d = await lim.admit(t)
+    assert not d.allowed and d.reason == "budget"
+
+
+async def test_concurrent_admits_never_exceed_bucket(redis):
+    """Many gateway instances hitting one bucket at once: exactly `burst` get through."""
+    limiters = [RedisLimiter(redis) for _ in range(4)]  # stands in for 4 instances
+    t = team(requests_per_minute=1, burst=50)
+    decisions = await asyncio.gather(*(limiters[i % 4].admit(t) for i in range(500)))
+    assert not any(d.degraded for d in decisions)  # the pool waited instead of failing open
+    assert sum(d.allowed for d in decisions) == 50
+
+
+async def test_redis_down_fails_open_by_default():
+    dead = Redis.from_url("redis://127.0.0.1:1", socket_connect_timeout=0.05)
+    try:
+        d = await RedisLimiter(dead).admit(team())
+        assert d.allowed and d.degraded
+        d = await RedisLimiter(dead, fail_open=False).admit(team())
+        assert not d.allowed and d.reason == "unavailable"
+        await RedisLimiter(dead).record(team(), 10, 0.1)  # must not raise
+    finally:
+        await dead.aclose()

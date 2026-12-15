@@ -1,0 +1,34 @@
+# Teams, their API keys (stored as SHA-256 hashes) and their limits.
+# Create a key with:  python -m gateway.keys new
+# Copy this file to teams.yaml and point GATEWAY_TEAMS_FILE at it.
+
+teams:
+  - id: demo
+    # hash of "gw-demo-key-change-me". Replace it before using this anywhere real.
+    key_hashes:
+      - 7018a9b44b48b9d345b2cd2ea8f61cc3ed377032819a3cd7975fb0a801b46727
+    limits:
+      requests_per_minute: 600
+      burst: 100
+      tokens_per_minute: 200000
+      monthly_budget_usd: 50
+
+  - id: load-test
+    # hash of "gw-load-test-key". High limits so load tests measure the gateway, not the limiter.
+    key_hashes:
+      - c00775bc3bae031e92632f00c539bf811bdcf3f37db035b9e641ebd1fdd9f734
+    limits:
+      requests_per_minute: 6000000
+      burst: 100000
+      tokens_per_minute: 1000000000
+      monthly_budget_usd: 1000000
+
+# US dollars per million tokens. Matched by exact model name, then by longest prefix.
+# These are EXAMPLE prices: check your providers' pricing pages and update them.
+pricing:
+  mock-1: {input: 1.0, output: 2.0}
+  gpt-5-mini: {input: 0.25, output: 2.0}
+  claude-haiku-5-5: {input: 1.0, output: 5.0}
+  llama: {input: 0, output: 0}
+
+default_price: {input: 0, output: 0}

@@ -6,17 +6,19 @@ Every AI request from your apps goes through one OpenAI-compatible endpoint. The
 picks a provider (OpenAI, Anthropic, or free local models through Ollama), switches to the
 next one when a provider fails, and tracks what each team spends.
 
-> **Status:** milestones 1 and 2 of 6 are done: the OpenAI-compatible API with streaming,
-> five providers, and fallback routing with retries and circuit breakers. Budgets, rate
-> limits, observability and load-test results are coming in the next milestones.
+> **Status:** milestones 1 to 3 of 6 are done: the OpenAI-compatible API with streaming,
+> five providers, fallback routing with circuit breakers, and team API keys with Redis rate
+> limits and budgets. Observability and load-test results are coming next.
 
 ## Quickstart
 
-No API keys needed. The `mock` provider answers instantly.
+No provider API keys needed. The `mock` provider answers instantly, and the example teams
+file has a demo key.
 
 ```bash
 docker compose up --build
 curl localhost:8080/v1/chat/completions \
+  -H 'authorization: Bearer gw-demo-key-change-me' \
   -H 'content-type: application/json' \
   -d '{"model":"mock","messages":[{"role":"user","content":"hi"}]}'
 ```
@@ -26,7 +28,7 @@ Any OpenAI SDK works by pointing `base_url` at the gateway:
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://localhost:8080/v1", api_key="unused-for-now")
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="gw-demo-key-change-me")
 print(
     client.chat.completions.create(model="mock", messages=[{"role": "user", "content": "hi"}])
     .choices[0]
@@ -47,7 +49,8 @@ The `chaos` provider fails on purpose. Put it first and every request falls back
 
 ```bash
 GATEWAY_PROVIDERS=chaos,mock docker compose up --build
-curl -si localhost:8080/v1/chat/completions -H 'content-type: application/json' \
+curl -si localhost:8080/v1/chat/completions -H 'authorization: Bearer gw-demo-key-change-me' \
+  -H 'content-type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}' | grep -i x-gateway
 # x-gateway-attempts: 3
 # x-gateway-fallback: true
@@ -97,6 +100,55 @@ sees, costs nothing on the hot path, and each instance learns about an outage af
 few failed requests. Everything that must be shared between instances (rate limits and
 budgets) goes to Redis in milestone 3.
 
+## Teams, rate limits and budgets
+
+Each team gets API keys and three limits, set in a YAML file
+([`teams.example.yaml`](teams.example.yaml)):
+
+```yaml
+teams:
+  - id: search
+    key_hashes: [<sha256 of the key>]   # python -m gateway.keys new
+    limits:
+      requests_per_minute: 600
+      burst: 100                 # short bursts above the average rate
+      tokens_per_minute: 200000  # LLM tokens, input + output
+      monthly_budget_usd: 50
+pricing:                         # USD per million tokens, matched by longest prefix
+  gpt-5-mini: {input: 0.25, output: 2.0}
+```
+
+- **Keys are stored only as SHA-256 hashes.** `python -m gateway.keys new` prints a new key
+  and its hash. A leaked config file leaks no keys.
+- **Requests per minute** is a token bucket: it refills continuously and allows bursts up to
+  `burst`.
+- **Tokens per minute** is charged after the answer, when the real count is known. A big
+  answer can push the bucket below zero, which blocks the team until it refills.
+- **Budgets** are counted in integer micro-dollars per team per calendar month (UTC), using
+  the `pricing` table and the token usage each provider reports.
+
+Over a limit, the gateway answers `429` with the OpenAI error shape, a `Retry-After` header
+and one of the codes `rate_limit_exceeded`, `tokens_rate_limit_exceeded` or
+`budget_exceeded`. Every response carries `X-RateLimit-Limit-Requests`,
+`X-RateLimit-Remaining-Requests` and `X-RateLimit-Remaining-Tokens`. `GET /v1/usage` shows
+a team its own limits and spend.
+
+**Why this scales out.** All three checks run as **one Lua script in Redis**: one network
+round trip per request, executed atomically, using Redis's clock. Any number of gateway
+instances can share the same limits without two of them ever taking the last request in a
+bucket (there is a test that fires 500 concurrent checks from 4 limiter instances at a
+bucket of 50 and gets exactly 50 through). Each team's keys share a `{team}` hash tag, so
+the scripts also work on Redis Cluster. Usage is written after the response is sent, so
+it adds no latency.
+
+**If Redis goes down** the gateway keeps serving (fails open) and logs a warning, because
+an outage of the limiter shouldn't become an outage of every AI feature. Set
+`GATEWAY_RATE_LIMIT_FAIL_OPEN=false` to refuse requests instead. Redis calls time out after
+`GATEWAY_REDIS_TIMEOUT_MS` (50 ms).
+
+Without `GATEWAY_TEAMS_FILE`, keys and limits are off. That's handy for local development
+only.
+
 ## Configuration
 
 All settings are environment variables. See [`.env.example`](.env.example).
@@ -112,6 +164,10 @@ All settings are environment variables. See [`.env.example`](.env.example).
 | `GATEWAY_RETRY_BACKOFF_MS` | `50` | Base of the jittered exponential backoff |
 | `GATEWAY_BREAKER_FAILURE_THRESHOLD` | `5` | Failures in a row that open a circuit |
 | `GATEWAY_BREAKER_COOLDOWN_S` | `30` | How long a circuit stays open before a probe |
+| `GATEWAY_TEAMS_FILE` | | Teams YAML file. Unset means no auth and no limits |
+| `GATEWAY_REDIS_URL` | `redis://localhost:6379/0` | Shared state for limits and budgets |
+| `GATEWAY_REDIS_TIMEOUT_MS` | `50` | Timeout for each Redis call |
+| `GATEWAY_RATE_LIMIT_FAIL_OPEN` | `true` | Serve requests if Redis is down |
 | `GATEWAY_MOCK_LATENCY_MS` | `0` | Fake latency for `mock` and `chaos` |
 | `GATEWAY_CHAOS_MODE` | `error` | `error` (503) or `hang` |
 | `GATEWAY_CHAOS_FAIL_RATE` | `1.0` | Share of `chaos` requests that fail |
@@ -129,6 +185,7 @@ All settings are environment variables. See [`.env.example`](.env.example).
 |---|---|
 | `POST /v1/chat/completions` | OpenAI-compatible, with `stream: true` support (SSE) |
 | `GET /v1/providers` | The provider chain with each circuit breaker's state |
+| `GET /v1/usage` | The calling team's limits and spend this month |
 | `GET /healthz` | Liveness check |
 
 Errors use the OpenAI error shape (`{"error": {"message", "type", "code"}}`), so existing SDKs
@@ -139,7 +196,8 @@ handle them.
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
-pytest
+pytest                                    # uses fakeredis
+REDIS_URL=redis://localhost:6379/0 pytest # limiter tests against a real Redis
 ruff check . && ruff format --check .
 uvicorn --factory gateway.main:app_factory --reload --port 8080
 ```
@@ -148,7 +206,7 @@ uvicorn --factory gateway.main:app_factory --reload --port 8080
 
 - [x] OpenAI-compatible API with streaming, mock and Ollama providers, CI
 - [x] Fallback routing with retries, timeouts and circuit breakers; OpenAI and Anthropic providers
-- [ ] Team API keys, Redis token-bucket rate limits, token and dollar budgets
+- [x] Team API keys, Redis token-bucket rate limits, token and dollar budgets
 - [ ] Prometheus metrics, OpenTelemetry tracing, Grafana dashboard
 - [ ] k6 load tests with measured throughput, p99 overhead and failover time
 - [ ] Architecture diagram and design notes
