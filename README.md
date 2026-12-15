@@ -6,9 +6,9 @@ Every AI request from your apps goes through one OpenAI-compatible endpoint. The
 picks a provider (OpenAI, Anthropic, or free local models through Ollama), switches to the
 next one when a provider fails, and tracks what each team spends.
 
-> **Status:** milestones 1 to 3 of 6 are done: the OpenAI-compatible API with streaming,
-> five providers, fallback routing with circuit breakers, and team API keys with Redis rate
-> limits and budgets. Observability and load-test results are coming next.
+> **Status:** milestones 1 to 4 of 6 are done: the OpenAI-compatible API with streaming,
+> five providers, fallback routing with circuit breakers, team API keys with Redis rate
+> limits and budgets, and Prometheus, Grafana and OpenTelemetry. Load-test results are next.
 
 ## Quickstart
 
@@ -35,6 +35,14 @@ print(
     .message.content
 )
 ```
+
+Then open:
+
+| | |
+|---|---|
+| Grafana dashboard | http://localhost:3000 |
+| Traces (Jaeger) | http://localhost:16686 |
+| Prometheus | http://localhost:9090 |
 
 ### Free local models with Ollama
 
@@ -149,6 +157,43 @@ an outage of the limiter shouldn't become an outage of every AI feature. Set
 Without `GATEWAY_TEAMS_FILE`, keys and limits are off. That's handy for local development
 only.
 
+## Observability
+
+**Metrics.** `GET /metrics` serves Prometheus metrics. Labels are limited to team ids,
+provider names and outcomes (never model names or user input), so the number of series
+stays small.
+
+| Metric | What it answers |
+|---|---|
+| `gateway_requests_total{team,provider,status,stream}` | Traffic and errors |
+| `gateway_overhead_seconds{stream}` | How much time the gateway adds on top of the providers |
+| `gateway_request_duration_seconds{provider,stream}` | End-to-end latency |
+| `gateway_time_to_first_token_seconds{provider}` | Streaming responsiveness, failover included |
+| `gateway_provider_attempts_total{provider,outcome}` | Errors, timeouts and skips per provider |
+| `gateway_fallbacks_total{served_by}` | How often the backup had to step in |
+| `gateway_circuit_state{provider}` | 0 closed, 1 half open, 2 open |
+| `gateway_tokens_total{team,provider,kind}` | Token usage |
+| `gateway_cost_usd_total{team}` | Spend |
+| `gateway_rate_limited_total{team,reason}` | Refusals by limit |
+| `gateway_limiter_degraded_total` | Requests let through while Redis was down |
+
+**Overhead** is measured on every request as total time minus the time spent waiting on
+providers (and retry backoff). It's the number to watch for the "under 20 ms p99" target.
+
+**Dashboard.** Grafana starts with the *LLM Gateway* dashboard already loaded
+([`deploy/grafana/dashboards/llm-gateway.json`](deploy/grafana/dashboards/llm-gateway.json)):
+throughput, overhead percentiles, fallback rate, circuit states, latency and time to first
+token by provider, tokens and spend per team, and limit refusals.
+
+**Alerts.** [`deploy/alerts.yml`](deploy/alerts.yml) has Prometheus rules for an open
+circuit, p99 overhead above 20 ms, more than 5% of requests finding no provider, and Redis
+being unreachable.
+
+**Traces.** Set `OTEL_EXPORTER_OTLP_ENDPOINT` and every request becomes a trace: the
+server span, one `llm.attempt` span per provider call (with provider, model and outcome),
+and the outgoing HTTP calls. A failover shows up as a failed attempt followed by a
+successful one. Without the variable, tracing is off and costs nothing.
+
 ## Configuration
 
 All settings are environment variables. See [`.env.example`](.env.example).
@@ -168,6 +213,7 @@ All settings are environment variables. See [`.env.example`](.env.example).
 | `GATEWAY_REDIS_URL` | `redis://localhost:6379/0` | Shared state for limits and budgets |
 | `GATEWAY_REDIS_TIMEOUT_MS` | `50` | Timeout for each Redis call |
 | `GATEWAY_RATE_LIMIT_FAIL_OPEN` | `true` | Serve requests if Redis is down |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | | Turns tracing on, e.g. `http://jaeger:4318` |
 | `GATEWAY_MOCK_LATENCY_MS` | `0` | Fake latency for `mock` and `chaos` |
 | `GATEWAY_CHAOS_MODE` | `error` | `error` (503) or `hang` |
 | `GATEWAY_CHAOS_FAIL_RATE` | `1.0` | Share of `chaos` requests that fail |
@@ -187,6 +233,7 @@ All settings are environment variables. See [`.env.example`](.env.example).
 | `GET /v1/providers` | The provider chain with each circuit breaker's state |
 | `GET /v1/usage` | The calling team's limits and spend this month |
 | `GET /healthz` | Liveness check |
+| `GET /metrics` | Prometheus metrics |
 
 Errors use the OpenAI error shape (`{"error": {"message", "type", "code"}}`), so existing SDKs
 handle them.
@@ -207,7 +254,7 @@ uvicorn --factory gateway.main:app_factory --reload --port 8080
 - [x] OpenAI-compatible API with streaming, mock and Ollama providers, CI
 - [x] Fallback routing with retries, timeouts and circuit breakers; OpenAI and Anthropic providers
 - [x] Team API keys, Redis token-bucket rate limits, token and dollar budgets
-- [ ] Prometheus metrics, OpenTelemetry tracing, Grafana dashboard
+- [x] Prometheus metrics, OpenTelemetry tracing, Grafana dashboard, alert rules
 - [ ] k6 load tests with measured throughput, p99 overhead and failover time
 - [ ] Architecture diagram and design notes
 

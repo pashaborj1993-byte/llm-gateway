@@ -1,0 +1,30 @@
+groups:
+  - name: llm-gateway
+    rules:
+      - alert: ProviderCircuitOpen
+        expr: max by (provider) (gateway_circuit_state) == 2
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Circuit open for {{ $labels.provider }}; traffic is failing over"
+
+      - alert: HighGatewayOverhead
+        expr: histogram_quantile(0.99, sum by (le) (rate(gateway_overhead_seconds_bucket[5m]))) > 0.02
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Gateway p99 overhead above 20 ms"
+
+      - alert: AllProvidersFailing
+        expr: sum(rate(gateway_requests_total{status=~"502|503"}[5m])) / sum(rate(gateway_requests_total[5m])) > 0.05
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "More than 5% of requests find no working provider"
+
+      - alert: RateLimiterDegraded
+        expr: rate(gateway_limiter_degraded_total[5m]) > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Redis unreachable: requests are passing without limit checks"

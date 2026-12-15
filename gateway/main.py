@@ -1,22 +1,26 @@
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from gateway import __version__
 from gateway.config import Settings, get_settings
 from gateway.limits import Decision, Limiter, RedisLimiter, make_redis
+from gateway.metrics import CIRCUIT_VALUE, Metrics
 from gateway.providers import Provider, ProviderError, build_providers
 from gateway.providers.base import estimate_tokens
 from gateway.router import NoProviderAvailable, RequestRejected, Router, RouteTrace
 from gateway.schemas import ChatCompletionRequest, StreamChunk, Usage, new_completion_id
 from gateway.teams import Team, TeamsConfig, load_teams
+from gateway.tracing import setup_tracing
 
 log = logging.getLogger("gateway")
 
@@ -103,8 +107,10 @@ def create_app(
     providers: list[Provider] | None = None,
     teams: TeamsConfig | None = None,
     limiter: Limiter | None = None,
+    metrics: Metrics | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
+    metrics = metrics or Metrics()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -129,6 +135,8 @@ def create_app(
             await p.aclose()
 
     app = FastAPI(title="LLM Gateway", version=__version__, lifespan=lifespan)
+    app.state.metrics = metrics
+    setup_tracing(app)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -172,12 +180,41 @@ def create_app(
             return
         cfg: TeamsConfig = request.app.state.teams
         cost = cfg.cost_usd(model, usage.prompt_tokens, usage.completion_tokens)
+        metrics.cost.labels(team.id).inc(cost)
         await request.app.state.limiter.record(team, usage.total_tokens, cost)
+
+    def count_tokens(team: Team | None, provider: str, usage: Usage) -> None:
+        team_id = team.id if team else "anonymous"
+        metrics.tokens.labels(team_id, provider, "prompt").inc(usage.prompt_tokens)
+        metrics.tokens.labels(team_id, provider, "completion").inc(usage.completion_tokens)
+
+    def observe(
+        team: Team | None, trace: RouteTrace, status: int, stream: bool, started: float
+    ) -> None:
+        elapsed = time.perf_counter() - started
+        team_id = team.id if team else "anonymous"
+        provider = trace.served_by or "none"
+        s = str(stream).lower()
+        metrics.requests.labels(team_id, provider, str(status), s).inc()
+        metrics.latency.labels(provider, s).observe(elapsed)
+        metrics.overhead.labels(s).observe(max(0.0, elapsed - trace.upstream_s))
+        if stream and trace.served_by:
+            metrics.ttft.labels(provider).observe(elapsed)
+        for a in trace.attempts:
+            metrics.attempts.labels(a.provider, a.outcome).inc()
+        if trace.served_by and trace.fell_back:
+            metrics.fallbacks.labels(provider).inc()
 
     @app.get("/healthz")
     async def healthz() -> dict:
         """Liveness: the process is up. Does not call providers or Redis."""
         return {"status": "ok", "version": __version__}
+
+    @app.get("/metrics", include_in_schema=False)
+    async def prometheus_metrics(request: Request) -> Response:
+        for p in request.app.state.router.status():
+            metrics.circuit.labels(p["name"]).set(CIRCUIT_VALUE[p["circuit"]])
+        return Response(generate_latest(metrics.registry), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/v1/providers")
     async def list_providers(request: Request) -> dict:
@@ -223,11 +260,15 @@ def create_app(
     @app.post("/v1/chat/completions", response_model=None)
     async def chat_completions(body: ChatCompletionRequest, request: Request, team: TeamDep):
         router: Router = request.app.state.router
+        started = time.perf_counter()
 
         decision: Decision | None = None
         if team is not None:
             decision = await request.app.state.limiter.admit(team)
+            if decision.degraded:
+                metrics.limiter_degraded.inc()
             if not decision.allowed:
+                metrics.limited.labels(team.id, decision.reason).inc()
                 message, code = LIMIT_ERRORS[decision.reason]
                 headers = limit_headers(decision)
                 if decision.retry_after_s:
@@ -240,7 +281,10 @@ def create_app(
             try:
                 chunks, trace = await router.stream(body)
             except (NoProviderAvailable, RequestRejected) as exc:
-                return _failure(exc, lim_h)
+                err = _failure(exc, lim_h)
+                observe(team, exc.trace, err.status_code, True, started)
+                return err
+            observe(team, trace, 200, True, started)
             served_model = next(a.model for a in trace.attempts if a.outcome == "ok")
             return StreamingResponse(
                 _sse_body(request, team, chunks, body, served_model, trace.served_by or ""),
@@ -251,7 +295,11 @@ def create_app(
         try:
             resp, trace = await router.complete(body)
         except (NoProviderAvailable, RequestRejected) as exc:
-            return _failure(exc, lim_h)
+            err = _failure(exc, lim_h)
+            observe(team, exc.trace, err.status_code, False, started)
+            return err
+        observe(team, trace, 200, False, started)
+        count_tokens(team, resp.provider, resp.usage)
         spawn(request, record_usage(request, team, resp.model, resp.usage))
         return JSONResponse(resp.model_dump(), headers={**trace_headers(trace), **lim_h})
 
@@ -285,6 +333,7 @@ def create_app(
                     completion_tokens=completion,
                     total_tokens=prompt + completion,
                 )
+            count_tokens(team, provider, usage)
             spawn(request, record_usage(request, team, served_model, usage))
         yield "data: [DONE]\n\n"
 

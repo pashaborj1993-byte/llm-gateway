@@ -133,3 +133,9 @@ async def test_stream_failure_after_first_token_propagates_and_counts():
             got.append(c)
     assert len(got) == 2
     assert router.breakers["a"]._failures == 1
+
+
+async def test_retry_on_same_provider_is_not_a_fallback():
+    a = ScriptedProvider("a", ["error"])
+    _, trace = await Router([a, ScriptedProvider("b")], settings()).complete(req())
+    assert trace.served_by == "a" and not trace.fell_back

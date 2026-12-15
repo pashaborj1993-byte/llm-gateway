@@ -22,10 +22,14 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
+from opentelemetry import trace as otel_trace
+
 from gateway.breaker import CircuitBreaker
 from gateway.config import Settings
 from gateway.providers import Provider, ProviderError
 from gateway.schemas import ChatCompletionRequest, ChatCompletionResponse, StreamChunk
+
+tracer = otel_trace.get_tracer("gateway.router")
 
 
 @dataclass
@@ -40,6 +44,29 @@ class Attempt:
 @dataclass
 class RouteTrace:
     attempts: list[Attempt] = field(default_factory=list)
+    backoff_s: float = 0.0
+
+    def add(self, attempt: Attempt) -> None:
+        self.attempts.append(attempt)
+        # One span per attempt, so failovers are visible in a trace. With no tracing
+        # configured this is a no-op span and costs almost nothing.
+        span = tracer.start_span(
+            "llm.attempt",
+            start_time=time.time_ns() - int(attempt.duration_ms * 1e6),
+            attributes={
+                "llm.provider": attempt.provider,
+                "llm.model": attempt.model,
+                "llm.outcome": attempt.outcome,
+            },
+        )
+        if attempt.error:
+            span.set_status(otel_trace.Status(otel_trace.StatusCode.ERROR, attempt.error))
+        span.end()
+
+    @property
+    def upstream_s(self) -> float:
+        """Time spent waiting on providers, including retry backoff."""
+        return sum(a.duration_ms for a in self.attempts) / 1000 + self.backoff_s
 
     @property
     def served_by(self) -> str | None:
@@ -48,7 +75,9 @@ class RouteTrace:
 
     @property
     def fell_back(self) -> bool:
-        return any(a.outcome != "ok" for a in self.attempts)
+        """True when the answer came from a provider other than the first one tried."""
+        served = self.served_by
+        return served is not None and bool(self.attempts) and served != self.attempts[0].provider
 
 
 class NoProviderAvailable(Exception):
@@ -106,7 +135,7 @@ class Router:
             sub = req.model_copy(update={"model": model})
             for retry in range(self.s.retries_per_provider + 1):
                 if not breaker.allow():
-                    trace.attempts.append(Attempt(provider.name, model, "skipped_open_circuit"))
+                    trace.add(Attempt(provider.name, model, "skipped_open_circuit"))
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -117,28 +146,22 @@ class Router:
                         resp = await provider.complete(sub)
                 except TimeoutError:
                     breaker.record_failure()
-                    trace.attempts.append(
-                        Attempt(provider.name, model, "timeout", "timed out", _ms(started))
-                    )
+                    trace.add(Attempt(provider.name, model, "timeout", "timed out", _ms(started)))
                 except ProviderError as exc:
                     if not exc.retryable:
                         breaker.record_success()  # the provider is healthy; the request is not
-                        trace.attempts.append(
-                            Attempt(provider.name, model, "rejected", str(exc), _ms(started))
-                        )
+                        trace.add(Attempt(provider.name, model, "rejected", str(exc), _ms(started)))
                         raise RequestRejected(exc, trace) from exc
                     breaker.record_failure()
-                    trace.attempts.append(
-                        Attempt(provider.name, model, "error", str(exc), _ms(started))
-                    )
+                    trace.add(Attempt(provider.name, model, "error", str(exc), _ms(started)))
                 else:
                     breaker.record_success()
-                    trace.attempts.append(Attempt(provider.name, model, "ok", None, _ms(started)))
+                    trace.add(Attempt(provider.name, model, "ok", None, _ms(started)))
                     return resp, trace
                 if retry < self.s.retries_per_provider:
-                    await asyncio.sleep(
-                        min(self._backoff(retry), max(0, deadline - time.monotonic()))
-                    )
+                    pause = min(self._backoff(retry), max(0, deadline - time.monotonic()))
+                    trace.backoff_s += pause
+                    await asyncio.sleep(pause)
 
         raise NoProviderAvailable(trace)
 
@@ -154,7 +177,7 @@ class Router:
             sub = req.model_copy(update={"model": model})
             for retry in range(self.s.retries_per_provider + 1):
                 if not breaker.allow():
-                    trace.attempts.append(Attempt(provider.name, model, "skipped_open_circuit"))
+                    trace.add(Attempt(provider.name, model, "skipped_open_circuit"))
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -167,33 +190,27 @@ class Router:
                 except TimeoutError:
                     await _aclose(it)
                     breaker.record_failure()
-                    trace.attempts.append(
+                    trace.add(
                         Attempt(provider.name, model, "timeout", "no first token", _ms(started))
                     )
                 except ProviderError as exc:
                     await _aclose(it)
                     if not exc.retryable:
                         breaker.record_success()
-                        trace.attempts.append(
-                            Attempt(provider.name, model, "rejected", str(exc), _ms(started))
-                        )
+                        trace.add(Attempt(provider.name, model, "rejected", str(exc), _ms(started)))
                         raise RequestRejected(exc, trace) from exc
                     breaker.record_failure()
-                    trace.attempts.append(
-                        Attempt(provider.name, model, "error", str(exc), _ms(started))
-                    )
+                    trace.add(Attempt(provider.name, model, "error", str(exc), _ms(started)))
                 except StopAsyncIteration:
                     breaker.record_failure()
-                    trace.attempts.append(
-                        Attempt(provider.name, model, "error", "empty stream", _ms(started))
-                    )
+                    trace.add(Attempt(provider.name, model, "error", "empty stream", _ms(started)))
                 else:
-                    trace.attempts.append(Attempt(provider.name, model, "ok", None, _ms(started)))
+                    trace.add(Attempt(provider.name, model, "ok", None, _ms(started)))
                     return self._rest(first, it, breaker), trace
                 if retry < self.s.retries_per_provider:
-                    await asyncio.sleep(
-                        min(self._backoff(retry), max(0, deadline - time.monotonic()))
-                    )
+                    pause = min(self._backoff(retry), max(0, deadline - time.monotonic()))
+                    trace.backoff_s += pause
+                    await asyncio.sleep(pause)
 
         raise NoProviderAvailable(trace)
 
