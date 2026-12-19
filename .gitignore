@@ -6,3 +6,6 @@ __pycache__/
 *.egg-info/
 .env
 teams.yaml
+
+# Redis snapshots from local runs
+*.rdb
