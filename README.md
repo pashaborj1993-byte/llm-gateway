@@ -16,16 +16,33 @@ next one when a provider fails, and tracks what each team spends.
   any OpenAI SDK works unchanged. Behind it: OpenAI, Anthropic, Ollama (free local models),
   plus `mock` and `chaos` providers for tests and demos.
 - **Fallback routing.** Retries with jittered backoff, per-provider circuit breakers, a
-  first-token timeout for streams, and one deadline per request. Measured: zero failed
-  requests at 1,000 req/s with the primary provider down.
+  first-token timeout for streams, and one deadline per request.
 - **Per-team keys, rate limits and budgets.** Hashed API keys; requests per minute, tokens
   per minute and a monthly dollar budget, all checked in one atomic Redis Lua call that any
   number of gateway copies can share.
+- **Every request accounted for.** A request id on every response and one JSON log line per
+  request with team, provider, tokens, cost and latency. Never the prompt, answer or key.
 - **Observability.** Prometheus metrics (including the time the gateway itself adds), a
   ready-made Grafana dashboard, alert rules and OpenTelemetry traces with one span per
   provider attempt.
-- **Fast.** One CPU core serves 1,000 req/s with 0 errors and under 5 ms p99 overhead.
-  [Results and method](#performance).
+<!-- loadtest:headline -->
+- **Measured.** At 1,000 requests a second on one CPU core, the gateway adds 0.6 ms at the median and 5.1 ms at p99 (worst of 3 runs), with 0 of 90,003 requests failed. With the first provider down, 0 of 30,001 failed. [Method and raw results](#performance).
+<!-- /loadtest:headline -->
+
+## Proven and optional
+
+| | Status | Evidence |
+|---|---|---|
+| Routing, fallback, circuit breakers, auth, limits, budgets | **Proven** | [Tests](tests), offline, on every push |
+| Limits shared by several gateway copies | **Proven** | Concurrency test on a real Redis in CI |
+| Request ids, logs, metrics, readiness, error handling | **Proven** | [Tests](tests/test_operations.py) |
+| Docker image and Compose setup | **Proven** | CI builds it and runs [`smoke.py`](loadtest/smoke.py) against it |
+| Performance numbers | **Proven, on one machine** | [Raw results](loadtest/results) and the [script](loadtest/run.py) that made them |
+| OpenAI and Anthropic | Adapter included, **not run live** | Tested against simulated HTTP responses, no API key used |
+| Ollama | Adapter included, no live run recorded | Tested against simulated HTTP responses |
+| AWS and Google Cloud | **Not deployed**, guide only | [Deploy guide](docs/deploy-guide.md) |
+
+There are no production users behind this project, and it doesn't claim any.
 
 ## Architecture
 
@@ -91,7 +108,7 @@ sequenceDiagram
     G->>P2: request with P2's default model
     P2-->>G: answer + token usage
     G-->>C: 200 + X-Gateway-Provider: P2, X-Gateway-Fallback: true
-    G-)R: RECORD script: tokens used, cost (after the response)
+    G-)R: RECORD script: tokens used, cost (after the response, batched per team)
 ```
 
 **Design choices**
@@ -103,6 +120,7 @@ sequenceDiagram
 | One Lua script per check | Atomic across copies, one round trip, Redis's clock instead of each host's |
 | Tokens charged after the answer | The real count is only known then; the bucket may go into debt and block the next call |
 | Circuit breakers per instance | No Redis call on the hot path; each copy learns about an outage within a few requests |
+| Fallback on 401 and 403 from a provider | That is the gateway's own key failing, not the client's |
 | No fallback on 400 | A bad request fails everywhere; trying more providers only wastes time and money |
 | Streams fail over until the first token | After that the client already has part of an answer |
 | Fail open if Redis is down (configurable) | A limiter outage shouldn't take down every AI feature |
@@ -178,7 +196,8 @@ The chain in `GATEWAY_PROVIDERS` is tried in order. For each request:
 3. **Retry what is worth retrying.** Timeouts, connection errors, 408, 409, 429 and 5xx are
    retried with jittered exponential backoff, then the next provider is tried.
 4. **Don't retry bad requests.** A 400 means the request itself is wrong. Every provider
-   would refuse it, so it goes straight back to the client.
+   would refuse it, so it goes straight back to the client. A 401 or 403 is different: it
+   means the gateway's own key is bad, so the next provider is tried at once.
 5. **Streams fail over until the first token.** If a provider sends nothing within
    `GATEWAY_FIRST_TOKEN_TIMEOUT_S`, the next one is tried. Once tokens have reached the
    client, a later failure is reported inside the stream.
@@ -188,14 +207,20 @@ Every response says what happened in `X-Gateway-Provider`, `X-Gateway-Fallback` 
 `X-Gateway-Attempts`. When every provider fails, the 502 (or 503 if all circuits are open)
 error body lists each attempt.
 
-**How fast is failover?** Measured on a laptop-class container with the chaos provider:
+**How fast is failover?** Time until the backup's answer arrives:
 
-| Failure | Time until the backup answers |
-|---|---|
-| Provider returns 5xx (with 1 retry) | about 20 to 40 ms |
-| Circuit already open | about 1 ms (no call is made) |
-| Provider hangs on a stream (`FIRST_TOKEN_TIMEOUT_S=0.5`) | about 0.5 s |
-| Provider host unreachable | at most `CONNECT_TIMEOUT_S` (0.5 s) per attempt |
+<!-- loadtest:failover -->
+| Failure | Median | Slowest |
+|---|---|---|
+| Provider returns 503 (with 1 retry) | 35 ms | 68 ms |
+| Circuit already open, so no call is made | 1.9 ms | 3.6 ms |
+| Stream hangs, `GATEWAY_FIRST_TOKEN_TIMEOUT_S=0.5` | 504 ms | 506 ms |
+
+One request at a time, 30 requests per row.
+<!-- /loadtest:failover -->
+
+A provider host that can't be reached costs at most `GATEWAY_CONNECT_TIMEOUT_S` (0.5 s) per
+attempt.
 
 A non-streaming request that hangs is only detected by `GATEWAY_REQUEST_TIMEOUT_S`, because
 a long answer can legitimately take many seconds. Streaming is the better choice when fast
@@ -204,7 +229,7 @@ failover matters. Circuit breakers then make sure later requests skip the slow p
 Breaker state lives in each gateway instance on purpose: it reflects what that instance
 sees, costs nothing on the hot path, and each instance learns about an outage after only a
 few failed requests. Everything that must be shared between instances (rate limits and
-budgets) goes to Redis in milestone 3.
+budgets) goes to Redis.
 
 ## Teams, rate limits and budgets
 
@@ -244,8 +269,9 @@ round trip per request, executed atomically, using Redis's clock. Any number of 
 instances can share the same limits without two of them ever taking the last request in a
 bucket (there is a test that fires 500 concurrent checks from 4 limiter instances at a
 bucket of 50 and gets exactly 50 through). Each team's keys share a `{team}` hash tag, so
-the scripts also work on Redis Cluster. Usage is written after the response is sent, so
-it adds no latency.
+the scripts also work on Redis Cluster. Usage is written after the response is sent, so it
+adds no latency, and charges that arrive within 10 ms of each other share one write. If the
+gateway process is killed, usage from that last moment is lost.
 
 **If Redis goes down** the gateway keeps serving (fails open) and logs a warning, because
 an outage of the limiter shouldn't become an outage of every AI feature. Set
@@ -258,42 +284,34 @@ only.
 ## Performance
 
 Measured with [k6](loadtest/) on **one gateway process pinned to one CPU core**, with API
-key checks, rate limits and budget tracking all on (two Redis round trips per request).
-Redis and k6 ran on other cores of the same 4-core cloud VM. The `mock` provider stands in
-for the LLM, so the numbers show what the gateway itself costs.
+key checks, rate limits, budgets and request logs all on. Redis and k6 ran on other cores of
+the same machine. The `mock` provider stands in for the LLM, so the numbers show what the
+gateway itself costs, not how fast a model answers.
 
-| Test | Rate | Errors | Client latency p50 / p99 | Gateway overhead p99 |
+<!-- loadtest:performance -->
+Measured on 2026-12-23 at commit `64d6868`, on a 4-core cloud VM (Intel(R) Xeon(R) Processor @ 2.10GHz, Linux, Python 3.13.18, Redis 7.0.15, k6 v1.4.2). Raw results: [`loadtest/results/2026-12-23.json`](loadtest/results/2026-12-23.json).
+
+| Test | Requests/s | Failed | Client latency p50 / p99 | Gateway overhead p50 / p99 |
 |---|---|---|---|---|
-| Instant provider | 1,000 req/s | 0 of 60,000 | 1.0 ms / 7 to 10 ms | under 5 ms |
-| Provider takes 200 ms | 1,000 req/s (about 200 in flight) | 0 of 30,000 | 202 ms / 213 ms | 4.6 ms |
-| Streaming, provider takes 200 ms | 500 req/s | 0 of 15,000 | 205 ms / 293 ms | |
-| First provider down (circuit open) | 1,000 req/s | 0 of 30,000 | 1.0 ms / 8 ms | |
-| First provider fails 30% of requests | 1,000 req/s | 0 of 30,000 | 2.2 ms / 53 ms | |
-| Saturation | about 1,400 req/s | 0 | p99 rises to 50+ ms | |
+| Instant provider, run 1 | 1,000 | 0 of 30,001 | 1.1 / 14 ms | 0.4 / 2.4 ms |
+| Instant provider, run 2 | 1,000 | 0 of 30,001 | 1.3 / 25 ms | 0.5 / 4.0 ms |
+| Instant provider, run 3 | 1,000 | 0 of 30,001 | 1.4 / 25 ms | 0.6 / 5.1 ms |
+| Provider takes 200 ms | 1,000 | 0 of 30,001 | 203 / 219 ms | 0.9 / 4.8 ms |
+| Streaming, provider takes 200 ms | 500 | 0 of 15,001 | 220 / 271 ms | 1.7 / 5.5 ms |
+| First provider down | 1,000 | 0 of 30,001 | 1.4 / 9.4 ms | 0.6 / 3.1 ms |
+| First provider fails 30% of requests | 1,000 | 0 of 30,001 | 1.3 / 13 ms | 0.5 / 2.6 ms |
 
-**What this means**
+**Limit of one core:** it kept up with 1,000 requests a second and fell behind at 1,200. Keeping up means no failed or unsent requests and a client p99 under 100 ms.
+<!-- /loadtest:performance -->
 
-- **Throughput:** one core handles **1,000 requests a second with no errors**, and tops out
-  around 1,400. Real LLM calls take hundreds of milliseconds to seconds, so the gateway is
-  never the bottleneck: at 1,000 req/s with a 200 ms provider it held about 200 requests in
-  flight and added under 5 ms at p99.
-- **Overhead:** the time the gateway adds (auth, rate limits, routing, serialisation) is
-  about **0.5 ms at the median and under 5 ms at p99**, well under the 20 ms target.
-- **Failover:** with the first provider down, **every request succeeded**. After 5 failures
-  the circuit opened, and the next 30,000 requests skipped the broken provider without
-  calling it (p99 8 ms). With a provider failing at random 30% of the time, the retry and
-  fallback kept errors at zero, and requests that needed the backup took about 29 ms on
-  average.
-- **Noise:** this was a shared cloud VM. One of three runs at 1,000 req/s had a p99 of
-  120 ms from CPU steal by neighbours, so the table shows the typical runs and this note
-  shows the outlier.
+*Overhead* is the total time minus the time spent waiting on providers. The numbers above are
+written by a script from the results file, and a test fails if the two disagree.
 
-**Scaling out.** The gateway keeps no per-user state in memory: keys and prices are
-static config, and rate limits and spend live in Redis. To serve more traffic, run more
-copies behind a load balancer (or more pods behind a Kubernetes Service). Each copy adds
-about 1,000 req/s per core. Redis does two small script calls per request, and one Redis
-node handles on the order of 100,000 of those a second, so it supports dozens of gateway
-copies before it needs Redis Cluster (the keys already use cluster hash tags).
+This is a shared cloud VM, so runs differ. That is why the first test is shown three times.
+
+**Scaling out.** The gateway keeps no per-user state in memory: keys and prices are static
+config, and rate limits and spend live in Redis. To serve more traffic, run more copies behind
+a load balancer. Running several copies under load has not been measured here.
 
 How the tests work and how to run them: [loadtest/README.md](loadtest/README.md).
 
@@ -329,6 +347,28 @@ token by provider, tokens and spend per team, and limit refusals.
 circuit, p99 overhead above 20 ms, more than 5% of requests finding no provider, and Redis
 being unreachable.
 
+**Logs.** One JSON object per line on stdout, and one `request` line per request, written when
+the response (or stream) has ended:
+
+```json
+{"ts":"2026-12-23T19:00:44.791Z","level":"info","logger":"gateway.request","msg":"request","request_id":"order-42","method":"POST","path":"/v1/chat/completions","team":"demo","requested_model":"auto","stream":false,"provider":"mock","attempts":3,"fallback":true,"upstream_ms":27.41,"overhead_ms":3.15,"model":"mock-1","prompt_tokens":1,"completion_tokens":4,"cost_usd":9e-06,"status":200,"duration_ms":33.88}
+```
+
+- **Request ids.** Send `X-Request-ID` and it is kept (up to 128 letters, digits, `.`, `_`
+  and `-`), otherwise one is made. It is on every response, errors included, and on every log
+  line the request caused.
+- **Cost** is tokens times the price table in the teams file, so it is as right as your prices.
+- **Broken streams** still get a line. `stream_outcome` says who ended it, and
+  `usage_estimated` marks token counts the provider never got to report.
+- **Prompts, answers and API keys are never logged.** A test checks this.
+- Health and metrics polling is logged at `DEBUG` only. `GATEWAY_LOG_FORMAT=text` is easier
+  to read in a terminal.
+
+**Health.** `/healthz` says the process is up. `/readyz` says it can do its job: it checks
+Redis and answers 503 only if Redis is down *and* limits fail closed. Open circuits are
+reported as `degraded` but don't fail the check, because a provider outage hits every copy at
+once and removing them all would help nobody.
+
 **Traces.** Set `OTEL_EXPORTER_OTLP_ENDPOINT` and every request becomes a trace: the
 server span, one `llm.attempt` span per provider call (with provider, model and outcome),
 and the outgoing HTTP calls. A failover shows up as a failed attempt followed by a
@@ -354,6 +394,9 @@ All settings are environment variables. See [`.env.example`](.env.example).
 | `GATEWAY_REDIS_TIMEOUT_MS` | `50` | Timeout for each Redis call |
 | `GATEWAY_RATE_LIMIT_FAIL_OPEN` | `true` | Serve requests if Redis is down |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | | Turns tracing on, e.g. `http://jaeger:4318` |
+| `GATEWAY_MAX_BODY_BYTES` | `10485760` | Larger requests get a 413 |
+| `GATEWAY_LOG_LEVEL` | `INFO` | `WARNING` turns the per-request lines off |
+| `GATEWAY_LOG_FORMAT` | `json` | `json` or `text` |
 | `GATEWAY_MOCK_LATENCY_MS` | `0` | Fake latency for `mock` and `chaos` |
 | `GATEWAY_CHAOS_MODE` | `error` | `error` (503) or `hang` |
 | `GATEWAY_CHAOS_FAIL_RATE` | `1.0` | Share of `chaos` requests that fail |
@@ -372,11 +415,51 @@ All settings are environment variables. See [`.env.example`](.env.example).
 | `POST /v1/chat/completions` | OpenAI-compatible, with `stream: true` support (SSE) |
 | `GET /v1/providers` | The provider chain with each circuit breaker's state |
 | `GET /v1/usage` | The calling team's limits and spend this month |
-| `GET /healthz` | Liveness check |
+| `GET /healthz` | Liveness: the process is up |
+| `GET /readyz` | Readiness: Redis and circuit states |
 | `GET /metrics` | Prometheus metrics |
 
 Errors use the OpenAI error shape (`{"error": {"message", "type", "code"}}`), so existing SDKs
-handle them.
+handle them. That includes unknown routes, oversized bodies (413) and crashes (500, with the
+details in the log and not in the response).
+
+```bash
+export KEY=gw-demo-key-change-me URL=localhost:8080
+
+# Stream an answer
+curl -N $URL/v1/chat/completions -H "authorization: Bearer $KEY" \
+  -H 'content-type: application/json' \
+  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+
+# Your own request id comes back, together with who answered and what is left
+curl -si $URL/v1/chat/completions -H "authorization: Bearer $KEY" \
+  -H 'content-type: application/json' -H 'x-request-id: order-42' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}' | grep -i '^x-'
+
+# What the team has spent, and whether this copy is ready
+curl -s $URL/v1/usage -H "authorization: Bearer $KEY"
+curl -s $URL/readyz
+```
+
+## Security notes
+
+- **Replace the example keys.** `teams.example.yaml` has public demo keys. Make real ones with
+  `python -m gateway.keys new` and keep them in your own `teams.yaml`, which git ignores.
+- **Without a teams file there is no authentication.** The gateway logs a warning at startup.
+- **`/metrics`, `/readyz` and `/v1/providers` need no key.** They show team ids, provider names
+  and traffic, not content. Keep them off the public internet.
+- **TLS is not included.** Run the gateway behind a load balancer or proxy that has it.
+- **Budgets are checked before a request and charged after it**, so requests already in flight
+  can take a team slightly over.
+- **Provider keys** come only from the environment, are held as secrets that don't print, and
+  the container runs as a non-root user.
+
+## Limits
+
+- Text chat only: no tool calls, images, embeddings or other OpenAI endpoints yet.
+- Teams and prices are read at startup, so a new key needs a restart.
+- Without Redis there are no shared limits, and by default requests pass while it is down.
+- The load tests use a mock provider. They measure the gateway, not a model.
 
 ## Development
 
@@ -386,6 +469,7 @@ pip install -e ".[dev]"
 pytest                                    # uses fakeredis
 REDIS_URL=redis://localhost:6379/0 pytest # limiter tests against a real Redis
 ruff check . && ruff format --check .
+python loadtest/smoke.py                  # checks a running gateway end to end
 uvicorn --factory gateway.main:app_factory --reload --port 8080
 ```
 
@@ -396,13 +480,17 @@ gateway/
   main.py          FastAPI app: auth, limits, routing, streaming, metrics
   router.py        fallback router (plans, retries, deadlines, stream failover)
   breaker.py       circuit breaker
+  middleware.py    request ids, body limit, last-resort errors, the request log line
+  logs.py          JSON and text log formats
+  errors.py        errors in the OpenAI shape
   limits.py        Redis Lua scripts for rate limits and budgets
   teams.py         teams, hashed keys, price table
   metrics.py       Prometheus metrics
   tracing.py       OpenTelemetry setup
   providers/       openai, anthropic, ollama, mock, chaos
 tests/             pytest suite (fakeredis locally, real Redis in CI)
-loadtest/          k6 scripts and the overhead reader
+loadtest/          k6 scripts, one-command runner, committed results, smoke test
+docs/              cloud deploy guide (not deployed)
 deploy/            Prometheus config, alert rules, Grafana dashboard
 ```
 
@@ -414,6 +502,7 @@ deploy/            Prometheus config, alert rules, Grafana dashboard
 - [x] Prometheus metrics, OpenTelemetry tracing, Grafana dashboard, alert rules
 - [x] k6 load tests with measured throughput, p99 overhead and failover time
 - [x] Architecture diagram and design notes
+- [x] Request ids, JSON request logs with cost, readiness, load test results kept in the repo
 
 Ideas for later: semantic response caching, per-team model allow-lists, cost-based routing
 (cheapest healthy provider first), and a Helm chart.

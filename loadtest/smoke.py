@@ -9,6 +9,7 @@ and teams.example.yaml, which is what docker compose starts by default.
 
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -56,8 +57,12 @@ def main(base: str) -> int:
     status, _, text = call(chat_url, {"model": "auto", "messages": []}, KEY)
     check("bad request is a 400", status == 400, text)
 
-    status, _, text = call(f"{base}/v1/usage", key=KEY)
-    spent = json.loads(text).get("spent_usd_this_month", 0)
+    for _ in range(20):  # spend is written just after the answer is sent
+        status, _, text = call(f"{base}/v1/usage", key=KEY)
+        spent = json.loads(text).get("spent_usd_this_month", 0)
+        if spent:
+            break
+        time.sleep(0.05)
     check("spend was recorded", status == 200 and spent > 0, text)
 
     status, _, text = call(f"{base}/metrics")
