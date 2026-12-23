@@ -53,6 +53,10 @@ class CircuitBreaker:
             return True
         return False
 
+    def release(self) -> None:
+        """The call ended without a verdict (the client hung up): let another probe through."""
+        self._probe_in_flight = False
+
     def record_success(self) -> None:
         self._failures = 0
         self._state = State.CLOSED

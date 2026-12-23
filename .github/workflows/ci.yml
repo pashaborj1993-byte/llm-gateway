@@ -34,11 +34,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t llm-gateway:ci .
-      - name: Smoke test the image
-        run: |
-          docker run -d --name gw -p 8080:8080 llm-gateway:ci
-          for i in $(seq 1 20); do curl -fs localhost:8080/healthz && break; sleep 1; done
-          curl -fs localhost:8080/v1/chat/completions \
-            -H 'content-type: application/json' \
-            -d '{"model":"mock","messages":[{"role":"user","content":"hi"}]}'
+      - run: docker compose up -d --build --wait gateway redis
+      - name: Smoke test the running stack
+        run: python3 loadtest/smoke.py http://localhost:8080
+      - if: failure()
+        run: docker compose logs gateway redis

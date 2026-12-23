@@ -11,6 +11,7 @@ gateway instances can never both take the last request in a bucket. The script u
 Redis's own clock, so instance clocks don't need to agree.
 """
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from gateway.teams import Team
 log = logging.getLogger("gateway.limits")
 
 MICRO = 1_000_000
+RECORD_WINDOW_S = 0.01  # usage reported within this window is written in one call
 SPEND_TTL_S = 40 * 24 * 3600  # a month key outlives its month, then cleans itself up
 
 # KEYS: request bucket, token bucket, spend counter
@@ -105,6 +107,7 @@ class Limiter(Protocol):
     async def admit(self, team: Team) -> Decision: ...
     async def record(self, team: Team, tokens: int, cost_usd: float) -> None: ...
     async def spent_usd(self, team: Team) -> float: ...
+    async def ping(self) -> bool: ...
     async def aclose(self) -> None: ...
 
 
@@ -135,6 +138,7 @@ class RedisLimiter:
         self.fail_open = fail_open
         self._admit = redis.register_script(ADMIT_LUA)
         self._record = redis.register_script(RECORD_LUA)
+        self._unwritten: dict[str, tuple[int, float]] = {}  # team id -> tokens, dollars
 
     @staticmethod
     def _keys(team: Team) -> tuple[str, str, str]:
@@ -180,6 +184,19 @@ class RedisLimiter:
         )
 
     async def record(self, team: Team, tokens: int, cost_usd: float) -> None:
+        """Charge a team. Under load, charges that arrive together share one Redis call.
+
+        The first charge waits a moment and then writes the total; the others only add to it.
+        """
+        if team.id in self._unwritten:
+            t, c = self._unwritten[team.id]
+            self._unwritten[team.id] = (t + tokens, c + cost_usd)
+            return
+        self._unwritten[team.id] = (tokens, cost_usd)
+        try:
+            await asyncio.sleep(RECORD_WINDOW_S)
+        finally:
+            tokens, cost_usd = self._unwritten.pop(team.id)
         lim = team.limits
         req_key, tok_key, spend_key = self._keys(team)
         try:
@@ -194,11 +211,19 @@ class RedisLimiter:
                 ],
             )
         except (RedisError, OSError) as exc:
-            log.warning("could not record usage for %s: %s", team.id, exc)
+            log.warning(
+                "could not record $%.6f and %d tokens for %s: %s", cost_usd, tokens, team.id, exc
+            )
 
     async def spent_usd(self, team: Team) -> float:
         raw = await self.redis.get(self._keys(team)[2])
         return int(raw or 0) / MICRO
+
+    async def ping(self) -> bool:
+        try:
+            return bool(await self.redis.ping())
+        except (RedisError, OSError):
+            return False
 
     async def aclose(self) -> None:
         await self.redis.aclose()

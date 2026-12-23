@@ -1,0 +1,225 @@
+{
+  "date": "2026-12-23",
+  "commit": "64d6868",
+  "uncommitted_changes": false,
+  "machine": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cores": 4,
+    "os": "Linux",
+    "python": "3.13.18",
+    "k6": "v1.4.2",
+    "redis": "7.0.15"
+  },
+  "scenarios": {
+    "instant": {
+      "target_rps": 1000,
+      "seconds": 30,
+      "requests": 30001,
+      "achieved_rps": 999.9,
+      "failed": 0,
+      "dropped": 0,
+      "latency_ms": {
+        "med": 1.13,
+        "p(95)": 2.64,
+        "p(99)": 14.33,
+        "max": 61.38
+      },
+      "served_by_backup": 0,
+      "overhead_ms": {
+        "p50": 0.41,
+        "p95": 1.0,
+        "p99": 2.37
+      },
+      "request_log_lines": 30001
+    },
+    "instant_run_2": {
+      "target_rps": 1000,
+      "seconds": 30,
+      "requests": 30001,
+      "achieved_rps": 999.9,
+      "failed": 0,
+      "dropped": 0,
+      "latency_ms": {
+        "med": 1.28,
+        "p(95)": 3.92,
+        "p(99)": 24.74,
+        "max": 90.27
+      },
+      "served_by_backup": 0,
+      "overhead_ms": {
+        "p50": 0.48,
+        "p95": 1.73,
+        "p99": 3.97
+      },
+      "request_log_lines": 30001
+    },
+    "instant_run_3": {
+      "target_rps": 1000,
+      "seconds": 30,
+      "requests": 30001,
+      "achieved_rps": 999.9,
+      "failed": 0,
+      "dropped": 0,
+      "latency_ms": {
+        "med": 1.41,
+        "p(95)": 5.63,
+        "p(99)": 25.1,
+        "max": 93.02
+      },
+      "served_by_backup": 0,
+      "overhead_ms": {
+        "p50": 0.56,
+        "p95": 2.19,
+        "p99": 5.1
+      },
+      "request_log_lines": 30001
+    },
+    "slow_provider": {
+      "target_rps": 1000,
+      "seconds": 30,
+      "requests": 30001,
+      "achieved_rps": 993.3,
+      "failed": 0,
+      "dropped": 0,
+      "latency_ms": {
+        "med": 202.54,
+        "p(95)": 206.86,
+        "p(99)": 219.2,
+        "max": 328.07
+      },
+      "served_by_backup": 0,
+      "overhead_ms": {
+        "p50": 0.88,
+        "p95": 2.43,
+        "p99": 4.77
+      },
+      "request_log_lines": 30001
+    },
+    "streaming": {
+      "target_rps": 500,
+      "seconds": 30,
+      "requests": 15001,
+      "achieved_rps": 496.6,
+      "failed": 0,
+      "dropped": 0,
+      "latency_ms": {
+        "med": 219.9,
+        "p(95)": 251.08,
+        "p(99)": 271.23,
+        "max": 283.95
+      },
+      "served_by_backup": 0,
+      "overhead_ms": {
+        "p50": 1.67,
+        "p95": 4.46,
+        "p99": 5.5
+      },
+      "request_log_lines": 15001
+    },
+    "provider_down": {
+      "target_rps": 1000,
+      "seconds": 30,
+      "requests": 30001,
+      "achieved_rps": 1000.0,
+      "failed": 0,
+      "dropped": 0,
+      "latency_ms": {
+        "med": 1.39,
+        "p(95)": 3.56,
+        "p(99)": 9.43,
+        "max": 63.55
+      },
+      "served_by_backup": 30001,
+      "overhead_ms": {
+        "p50": 0.55,
+        "p95": 1.75,
+        "p99": 3.13
+      },
+      "request_log_lines": 30001
+    },
+    "provider_flaky": {
+      "target_rps": 1000,
+      "seconds": 30,
+      "requests": 30001,
+      "achieved_rps": 1000.0,
+      "failed": 0,
+      "dropped": 0,
+      "latency_ms": {
+        "med": 1.33,
+        "p(95)": 3.12,
+        "p(99)": 12.52,
+        "max": 79.68
+      },
+      "served_by_backup": 29576,
+      "overhead_ms": {
+        "p50": 0.5,
+        "p95": 1.48,
+        "p99": 2.6
+      },
+      "request_log_lines": 30001
+    }
+  },
+  "failover": {
+    "error_with_one_retry": {
+      "n": 30,
+      "median_ms": 35.3,
+      "max_ms": 67.7
+    },
+    "circuit_open": {
+      "n": 30,
+      "median_ms": 1.9,
+      "max_ms": 3.6
+    },
+    "stream_hangs_500ms_timeout": {
+      "n": 30,
+      "median_ms": 504.0,
+      "max_ms": 505.8
+    }
+  },
+  "saturation": [
+    {
+      "target_rps": 1000,
+      "seconds": 10,
+      "requests": 10001,
+      "achieved_rps": 999.8,
+      "failed": 0,
+      "dropped": 0,
+      "latency_ms": {
+        "med": 1.21,
+        "p(95)": 2.74,
+        "p(99)": 16.84,
+        "max": 39.73
+      },
+      "served_by_backup": 0,
+      "overhead_ms": {
+        "p50": 0.44,
+        "p95": 1.0,
+        "p99": 2.32
+      },
+      "request_log_lines": 10001,
+      "kept_up": true
+    },
+    {
+      "target_rps": 1200,
+      "seconds": 10,
+      "requests": 12000,
+      "achieved_rps": 1185.8,
+      "failed": 0,
+      "dropped": 0,
+      "latency_ms": {
+        "med": 59.07,
+        "p(95)": 422.1,
+        "p(99)": 535.78,
+        "max": 585.42
+      },
+      "served_by_backup": 0,
+      "overhead_ms": {
+        "p50": 16.15,
+        "p95": 100.0,
+        "p99": 100.0
+      },
+      "request_log_lines": 12000,
+      "kept_up": false
+    }
+  ]
+}

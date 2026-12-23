@@ -84,6 +84,31 @@ async def test_concurrent_admits_never_exceed_bucket(redis):
     assert sum(d.allowed for d in decisions) == 50
 
 
+async def test_charges_that_arrive_together_share_one_write(redis):
+    lim = RedisLimiter(redis)
+    a, b = team(tokens_per_minute=1000), team()
+    calls = 0
+    write = lim._record
+
+    async def counted(**kw):
+        nonlocal calls
+        calls += 1
+        return await write(**kw)
+
+    lim._record = counted
+    await asyncio.gather(
+        *(lim.record(a, tokens=3, cost_usd=0.001) for _ in range(100)),
+        lim.record(b, tokens=1, cost_usd=0.5),
+    )
+    assert calls == 2  # one per team
+    assert await lim.spent_usd(a) == pytest.approx(0.1)
+    assert await lim.spent_usd(b) == pytest.approx(0.5)
+    assert (await lim.admit(a)).tokens_remaining == pytest.approx(700, abs=5)
+
+    await lim.record(a, tokens=3, cost_usd=0.001)  # a later charge is written on its own
+    assert await lim.spent_usd(a) == pytest.approx(0.101)
+
+
 async def test_redis_down_fails_open_by_default():
     dead = Redis.from_url("redis://127.0.0.1:1", socket_connect_timeout=0.05)
     try:
