@@ -38,7 +38,7 @@ def setup_tracing(app: FastAPI, service_name: str = "llm-gateway") -> bool:
     )
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
     trace.set_tracer_provider(provider)
-    FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz,metrics")
+    FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz,readyz,metrics")
     HTTPXClientInstrumentor().instrument()
     log.info("tracing enabled, exporting to %s", os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"])
     return True

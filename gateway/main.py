@@ -3,7 +3,7 @@ import gc
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
 
@@ -11,11 +11,17 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from redis.exceptions import RedisError
+from starlette.exceptions import HTTPException
+from starlette.types import Receive, Scope, Send
 
 from gateway import __version__
 from gateway.config import Settings, get_settings
+from gateway.errors import GatewayError, openai_error
 from gateway.limits import Decision, Limiter, RedisLimiter, make_redis
+from gateway.logs import setup_logging, to_json
 from gateway.metrics import CIRCUIT_VALUE, Metrics
+from gateway.middleware import RequestMiddleware
 from gateway.providers import Provider, ProviderError, build_providers
 from gateway.providers.base import estimate_tokens
 from gateway.router import NoProviderAvailable, RequestRejected, Router, RouteTrace
@@ -24,36 +30,6 @@ from gateway.teams import Team, TeamsConfig, load_teams
 from gateway.tracing import setup_tracing
 
 log = logging.getLogger("gateway")
-
-
-class GatewayError(Exception):
-    def __init__(
-        self,
-        status: int,
-        message: str,
-        err_type: str,
-        code: str | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.status, self.message, self.err_type, self.code = status, message, err_type, code
-        self.headers = headers
-
-
-def openai_error(
-    status: int,
-    message: str,
-    err_type: str,
-    code: str | None = None,
-    headers: dict[str, str] | None = None,
-    **extra,
-) -> JSONResponse:
-    """Errors use the OpenAI error shape so existing SDKs can parse them."""
-    return JSONResponse(
-        status_code=status,
-        content={"error": {"message": message, "type": err_type, "code": code, **extra}},
-        headers=headers,
-    )
 
 
 def trace_headers(trace: RouteTrace) -> dict[str, str]:
@@ -92,7 +68,21 @@ def sse(chunk: StreamChunk, *, completion_id: str, model: str, provider: str) ->
     }
     if chunk.usage is not None:
         body["usage"] = chunk.usage.model_dump()
-    return f"data: {json.dumps(body, separators=(',', ':'))}\n\n"
+    return f"data: {to_json(body)}\n\n"
+
+
+class ClosingStreamingResponse(StreamingResponse):
+    """Closes its generator as soon as the response ends, even if the client hung up.
+
+    Otherwise an abandoned stream is only cleaned up when Python garbage-collects it, so the
+    provider call would stay open and its tokens would be charged late.
+    """
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.body_iterator.aclose()
 
 
 LIMIT_ERRORS = {
@@ -142,6 +132,7 @@ def create_app(
 
     app = FastAPI(title="LLM Gateway", version=__version__, lifespan=lifespan)
     app.state.metrics = metrics
+    app.add_middleware(RequestMiddleware, max_body_bytes=settings.max_body_bytes)
     setup_tracing(app)
 
     @app.exception_handler(RequestValidationError)
@@ -153,8 +144,17 @@ def create_app(
         )
 
     @app.exception_handler(GatewayError)
-    async def _gateway_error(_: Request, exc: GatewayError) -> JSONResponse:
+    async def _gateway_error(request: Request, exc: GatewayError) -> JSONResponse:
+        request.state.log_fields["error_code"] = exc.code
         return openai_error(exc.status, exc.message, exc.err_type, exc.code, exc.headers)
+
+    @app.exception_handler(HTTPException)
+    async def _http_error(_: Request, exc: HTTPException) -> JSONResponse:
+        """404, 405 and 413 raised by the framework or the middleware."""
+        code = "request_too_large" if exc.status_code == 413 else None
+        return openai_error(
+            exc.status_code, str(exc.detail), "invalid_request_error", code, exc.headers
+        )
 
     async def current_team(request: Request) -> Team | None:
         cfg: TeamsConfig | None = request.app.state.teams
@@ -171,6 +171,7 @@ def create_app(
                 "invalid_api_key",
                 {"WWW-Authenticate": "Bearer"},
             )
+        request.state.log_fields["team"] = team.id
         return team
 
     TeamDep = Annotated[Team | None, Depends(current_team)]
@@ -181,21 +182,32 @@ def create_app(
         request.app.state.background.add(task)
         task.add_done_callback(request.app.state.background.discard)
 
-    async def record_usage(request: Request, team: Team | None, model: str, usage: Usage) -> None:
-        if team is None:
-            return
-        cfg: TeamsConfig = request.app.state.teams
-        cost = cfg.cost_usd(model, usage.prompt_tokens, usage.completion_tokens)
-        metrics.cost.labels(team.id).inc(cost)
-        await request.app.state.limiter.record(team, usage.total_tokens, cost)
-
-    def count_tokens(team: Team | None, provider: str, usage: Usage) -> None:
+    def settle(
+        request: Request, team: Team | None, provider: str, model: str, usage: Usage
+    ) -> None:
+        """Count a finished answer's tokens and cost, and charge the team in the background."""
         team_id = team.id if team else "anonymous"
         metrics.tokens.labels(team_id, provider, "prompt").inc(usage.prompt_tokens)
         metrics.tokens.labels(team_id, provider, "completion").inc(usage.completion_tokens)
+        fields = request.state.log_fields
+        fields["model"] = model
+        fields["prompt_tokens"] = usage.prompt_tokens
+        fields["completion_tokens"] = usage.completion_tokens
+        if team is None:
+            return  # no teams file means no price table either, so the cost is unknown
+        cfg: TeamsConfig = request.app.state.teams
+        cost = cfg.cost_usd(model, usage.prompt_tokens, usage.completion_tokens)
+        metrics.cost.labels(team.id).inc(cost)
+        fields["cost_usd"] = round(cost, 8)
+        spawn(request, request.app.state.limiter.record(team, usage.total_tokens, cost))
 
     def observe(
-        team: Team | None, trace: RouteTrace, status: int, stream: bool, started: float
+        request: Request,
+        team: Team | None,
+        trace: RouteTrace,
+        status: int,
+        stream: bool,
+        started: float,
     ) -> None:
         elapsed = time.perf_counter() - started
         team_id = team.id if team else "anonymous"
@@ -203,18 +215,48 @@ def create_app(
         s = str(stream).lower()
         metrics.requests.labels(team_id, provider, str(status), s).inc()
         metrics.latency.labels(provider, s).observe(elapsed)
-        metrics.overhead.labels(s).observe(max(0.0, elapsed - trace.upstream_s))
+        overhead = max(0.0, elapsed - trace.upstream_s)
+        metrics.overhead.labels(s).observe(overhead)
         if stream and trace.served_by:
             metrics.ttft.labels(provider).observe(elapsed)
         for a in trace.attempts:
             metrics.attempts.labels(a.provider, a.outcome).inc()
         if trace.served_by and trace.fell_back:
             metrics.fallbacks.labels(provider).inc()
+        fields = request.state.log_fields
+        fields["provider"] = trace.served_by
+        fields["attempts"] = len(trace.attempts)
+        fields["fallback"] = trace.fell_back
+        fields["upstream_ms"] = round(trace.upstream_s * 1000, 2)
+        fields["overhead_ms"] = round(overhead * 1000, 2)
+        if stream and trace.served_by:
+            fields["ttft_ms"] = round(elapsed * 1000, 2)
 
     @app.get("/healthz")
     async def healthz() -> dict:
         """Liveness: the process is up. Does not call providers or Redis."""
         return {"status": "ok", "version": __version__}
+
+    @app.get("/readyz", response_model=None)
+    async def readyz(request: Request) -> JSONResponse:
+        """Readiness: can this instance do its job? Point load balancers here.
+
+        Redis being down only makes the instance unready when limits fail closed; failing
+        open, it still serves. Open circuits are reported but never fail the check: a provider
+        outage hits every instance at once, and taking them all out of rotation would replace
+        a clear error with none.
+        """
+        state = request.app.state
+        redis = "not_used"
+        if state.limiter is not None:
+            redis = "ok" if await state.limiter.ping() else "down"
+        ready = redis != "down" or settings.rate_limit_fail_open
+        circuits = {p["name"]: p["circuit"] for p in state.router.status()}
+        degraded = redis == "down" or "open" in circuits.values()
+        status = "not_ready" if not ready else "degraded" if degraded else "ready"
+        return JSONResponse(
+            {"status": status, "redis": redis, "circuits": circuits}, 200 if ready else 503
+        )
 
     @app.get("/metrics", include_in_schema=False)
     async def prometheus_metrics(request: Request) -> Response:
@@ -232,7 +274,12 @@ def create_app(
         """The calling team's limits and spend this month."""
         if team is None:
             return {"team": None, "auth": "disabled"}
-        spent = await request.app.state.limiter.spent_usd(team)
+        try:
+            spent = await request.app.state.limiter.spent_usd(team)
+        except (RedisError, OSError) as exc:
+            raise GatewayError(
+                503, "Usage is unavailable right now", "server_error", "limiter_unavailable"
+            ) from exc
         budget = team.limits.monthly_budget_usd
         return {
             "team": team.id,
@@ -267,6 +314,7 @@ def create_app(
     async def chat_completions(body: ChatCompletionRequest, request: Request, team: TeamDep):
         router: Router = request.app.state.router
         started = time.perf_counter()
+        request.state.log_fields.update(requested_model=body.model, stream=body.stream)
 
         decision: Decision | None = None
         if team is not None:
@@ -288,11 +336,11 @@ def create_app(
                 chunks, trace = await router.stream(body)
             except (NoProviderAvailable, RequestRejected) as exc:
                 err = _failure(exc, lim_h)
-                observe(team, exc.trace, err.status_code, True, started)
+                observe(request, team, exc.trace, err.status_code, True, started)
                 return err
-            observe(team, trace, 200, True, started)
+            observe(request, team, trace, 200, True, started)
             served_model = next(a.model for a in trace.attempts if a.outcome == "ok")
-            return StreamingResponse(
+            return ClosingStreamingResponse(
                 _sse_body(request, team, chunks, body, served_model, trace.served_by or ""),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", **trace_headers(trace), **lim_h},
@@ -302,11 +350,10 @@ def create_app(
             resp, trace = await router.complete(body)
         except (NoProviderAvailable, RequestRejected) as exc:
             err = _failure(exc, lim_h)
-            observe(team, exc.trace, err.status_code, False, started)
+            observe(request, team, exc.trace, err.status_code, False, started)
             return err
-        observe(team, trace, 200, False, started)
-        count_tokens(team, resp.provider, resp.usage)
-        spawn(request, record_usage(request, team, resp.model, resp.usage))
+        observe(request, team, trace, 200, False, started)
+        settle(request, team, resp.provider, resp.model, resp.usage)
         # Serialise with pydantic-core (Rust) directly instead of dict -> json.dumps.
         return Response(
             resp.model_dump_json(),
@@ -317,7 +364,7 @@ def create_app(
     async def _sse_body(
         request: Request,
         team: Team | None,
-        chunks: AsyncIterator[StreamChunk],
+        chunks: AsyncGenerator[StreamChunk],
         body: ChatCompletionRequest,
         served_model: str,
         provider: str,
@@ -325,17 +372,23 @@ def create_app(
         cid = new_completion_id()
         usage: Usage | None = None
         text_len = 0
+        fields = request.state.log_fields
+        fields["stream_outcome"] = "client_disconnected"  # until we know better
         try:
             async for chunk in chunks:
                 usage = chunk.usage or usage
                 text_len += len(chunk.delta)
                 yield sse(chunk, completion_id=cid, model=body.model, provider=provider)
+            fields["stream_outcome"] = "ok"
         except ProviderError as exc:
             # Headers and part of the answer are already sent, so report it inside the stream.
             log.warning("provider failed mid-stream: %s", exc)
+            fields["stream_outcome"] = "provider_failed"
             err = {"error": {"message": str(exc), "type": "upstream_error"}}
             yield f"data: {json.dumps(err)}\n\n"
         finally:
+            await chunks.aclose()  # hang up on the provider if the client has gone
+            fields["usage_estimated"] = usage is None
             if usage is None:  # the stream broke before usage arrived: charge an estimate
                 prompt = sum(estimate_tokens(m.content) for m in body.messages)
                 completion = max(1, text_len // 4)
@@ -344,13 +397,16 @@ def create_app(
                     completion_tokens=completion,
                     total_tokens=prompt + completion,
                 )
-            count_tokens(team, provider, usage)
-            spawn(request, record_usage(request, team, served_model, usage))
+            settle(request, team, provider, served_model, usage)
         yield "data: [DONE]\n\n"
 
+    # Routes are matched in order. Nearly all traffic is chat, so try that one first.
+    app.router.routes.insert(0, app.router.routes.pop())
     return app
 
 
 def app_factory() -> FastAPI:
     """Entry point for `uvicorn --factory gateway.main:app_factory`."""
-    return create_app()
+    settings = get_settings()
+    setup_logging(settings.log_level, settings.log_format)
+    return create_app(settings)

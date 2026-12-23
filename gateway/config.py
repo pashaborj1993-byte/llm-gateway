@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     redis_timeout_ms: float = 50.0
     rate_limit_fail_open: bool = True  # if Redis is down, let requests through
+
+    max_body_bytes: int = Field(default=10 * 1024 * 1024, gt=0)  # bigger requests get a 413
+
+    log_level: str = "INFO"
+    log_format: Literal["json", "text"] = "json"
 
     # Python GC thresholds (gen0, gen1, gen2). Higher gen0 means fewer, cheaper pauses.
     gc_thresholds: tuple[int, int, int] = (50_000, 20, 20)
