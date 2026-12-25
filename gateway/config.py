@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     redis_timeout_ms: float = 50.0
     rate_limit_fail_open: bool = True  # if Redis is down, let requests through
+    # Answer length assumed when holding budget for a request that sets no max_tokens.
+    budget_default_output_tokens: int = Field(default=4096, gt=0)
 
     max_body_bytes: int = Field(default=10 * 1024 * 1024, gt=0)  # bigger requests get a 413
 
