@@ -50,3 +50,31 @@ def test_probe_success_closes_failure_reopens():
     b.record_success()
     assert b.state is State.CLOSED
     assert b.allow()
+
+
+def test_late_success_from_before_the_outage_does_not_close_the_circuit():
+    clock = Clock()
+    b = CircuitBreaker(failure_threshold=2, cooldown_s=10, clock=clock)
+    slow, *failing = [b.allow() for _ in range(3)]
+    for permit in failing:
+        permit.failure()
+    assert b.state is State.OPEN
+    slow.success()
+    assert b.state is State.OPEN
+
+
+def test_late_results_do_not_disturb_the_probe():
+    clock = Clock()
+    b = CircuitBreaker(failure_threshold=1, cooldown_s=10, clock=clock)
+    old = [b.allow() for _ in range(4)]
+    old[0].failure()
+    clock.t = 5
+    old[1].failure()  # must not restart the cooldown
+    clock.t = 10
+    probe = b.allow()
+    old[2].release()  # must not free the probe's slot
+    assert not b.allow()
+    old[3].failure()  # must not reopen the circuit while the probe is running
+    assert b.state is State.HALF_OPEN
+    probe.success()
+    assert b.state is State.CLOSED

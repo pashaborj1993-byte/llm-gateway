@@ -9,6 +9,7 @@ API keys are stored only as SHA-256 hashes. Create one with:
 """
 
 import hashlib
+from collections.abc import Iterable
 from pathlib import Path
 
 import yaml
@@ -88,6 +89,10 @@ class TeamsConfig(BaseModel):
     def cost_usd(self, model: str, prompt_tokens: int, completion_tokens: int) -> float:
         p = self.price(model)
         return (prompt_tokens * p.input + completion_tokens * p.output) / 1_000_000
+
+    def max_cost_usd(self, models: Iterable[str], prompt_tokens: int, output_tokens: int) -> float:
+        """The most a request could cost, whichever of `models` ends up answering it."""
+        return max(self.cost_usd(m, prompt_tokens, output_tokens) for m in models)
 
 
 def load_teams(path: str | Path) -> TeamsConfig:

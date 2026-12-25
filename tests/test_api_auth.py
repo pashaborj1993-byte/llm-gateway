@@ -1,3 +1,5 @@
+import asyncio
+
 import fakeredis
 import httpx
 import pytest
@@ -6,8 +8,10 @@ from gateway.config import Settings
 from gateway.limits import RedisLimiter
 from gateway.main import create_app
 from gateway.providers.mock import MockProvider
+from gateway.router import Router
 from gateway.teams import TeamsConfig, hash_key
 from tests.conftest import chat
+from tests.fakes import ScriptedProvider
 
 KEY = "gw-team-a"
 
@@ -44,8 +48,6 @@ def make_client():
 
 
 async def drain(app) -> None:
-    import asyncio
-
     await asyncio.gather(*list(app.state.background))
 
 
@@ -74,8 +76,9 @@ async def test_rate_limit_headers_and_429(make_client):
 
 
 async def test_spend_is_recorded_and_budget_enforced(make_client):
-    c, ctx, app = await make_client(teams(monthly_budget_usd=0.005))
-    r = await c.post("/v1/chat/completions", json=chat("hello there"))
+    c, ctx, app = await make_client(teams(monthly_budget_usd=0.04))
+    ask = chat("hello there", max_tokens=10)
+    r = await c.post("/v1/chat/completions", json=ask)
     await drain(app)
     usage = (await c.get("/v1/usage")).json()
     tokens = r.json()["usage"]["total_tokens"]
@@ -83,14 +86,43 @@ async def test_spend_is_recorded_and_budget_enforced(make_client):
     assert usage["spent_usd_this_month"] == pytest.approx(tokens * 0.001)
 
     # keep going until the budget is used up
-    for _ in range(10):
-        r = await c.post("/v1/chat/completions", json=chat("hello there"))
+    for _ in range(20):
+        r = await c.post("/v1/chat/completions", json=ask)
         await drain(app)
         if r.status_code == 429:
             break
     await ctx.__aexit__(None, None, None)
     assert r.status_code == 429
     assert r.json()["error"]["code"] == "budget_exceeded"
+
+
+async def test_simultaneous_requests_stay_inside_the_budget(make_client):
+    c, ctx, app = await make_client(teams(monthly_budget_usd=0.1))
+    ask = chat("hello there", max_tokens=10)
+    replies = await asyncio.gather(
+        *(c.post("/v1/chat/completions", json=ask) for _ in range(40)),
+        *(c.post("/v1/chat/completions", json=ask | {"stream": True}) for _ in range(40)),
+    )
+    await drain(app)
+    spent = (await c.get("/v1/usage")).json()["spent_usd_this_month"]
+    held = await app.state.limiter.redis.get("gw:hold:{a}:sum")
+    await ctx.__aexit__(None, None, None)
+    codes = {r.status_code for r in replies}
+    assert codes == {200, 429}
+    assert 0 < spent <= 0.1
+    assert int(held) == 0  # every hold was given back
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_failed_request_gives_its_hold_back(make_client, stream):
+    c, ctx, app = await make_client(teams(monthly_budget_usd=0.03))
+    app.state.router = Router([ScriptedProvider("mock", ["bad_request"])], Settings(_env_file=None))
+    ask = chat("hello there", max_tokens=10, stream=stream)
+    first = await c.post("/v1/chat/completions", json=ask)
+    await drain(app)
+    second = await c.post("/v1/chat/completions", json=ask)
+    await ctx.__aexit__(None, None, None)
+    assert (first.status_code, second.status_code) == (400, 200)
 
 
 async def test_streaming_usage_is_recorded(make_client):

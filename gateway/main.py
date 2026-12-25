@@ -25,7 +25,13 @@ from gateway.middleware import RequestMiddleware
 from gateway.providers import Provider, ProviderError, build_providers
 from gateway.providers.base import estimate_tokens
 from gateway.router import NoProviderAvailable, RequestRejected, Router, RouteTrace
-from gateway.schemas import ChatCompletionRequest, StreamChunk, Usage, new_completion_id
+from gateway.schemas import (
+    ChatCompletionRequest,
+    ChatMessage,
+    StreamChunk,
+    Usage,
+    new_completion_id,
+)
 from gateway.teams import Team, TeamsConfig, load_teams
 from gateway.tracing import setup_tracing
 
@@ -85,10 +91,22 @@ class ClosingStreamingResponse(StreamingResponse):
             await self.body_iterator.aclose()
 
 
+def max_prompt_tokens(messages: list[ChatMessage]) -> int:
+    """A deliberately high guess, to hold budget with. English is about 4 bytes per token and
+    most other languages 2 to 3, plus a few tokens of framing per message."""
+    return sum(
+        8 + (len(m.content) if m.content.isascii() else len(m.content.encode())) // 2
+        for m in messages
+    )
+
+
 LIMIT_ERRORS = {
     "requests": ("Rate limit reached for requests", "rate_limit_exceeded"),
     "tokens": ("Rate limit reached for tokens", "tokens_rate_limit_exceeded"),
-    "budget": ("Monthly budget used up for this team", "budget_exceeded"),
+    "budget": (
+        "Not enough of this team's monthly budget is left for this request",
+        "budget_exceeded",
+    ),
     "unavailable": ("Rate limiter unavailable", "limiter_unavailable"),
 }
 
@@ -183,7 +201,12 @@ def create_app(
         task.add_done_callback(request.app.state.background.discard)
 
     def settle(
-        request: Request, team: Team | None, provider: str, model: str, usage: Usage
+        request: Request,
+        team: Team | None,
+        provider: str,
+        model: str,
+        usage: Usage,
+        hold: str,
     ) -> None:
         """Count a finished answer's tokens and cost, and charge the team in the background."""
         team_id = team.id if team else "anonymous"
@@ -199,7 +222,12 @@ def create_app(
         cost = cfg.cost_usd(model, usage.prompt_tokens, usage.completion_tokens)
         metrics.cost.labels(team.id).inc(cost)
         fields["cost_usd"] = round(cost, 8)
-        spawn(request, request.app.state.limiter.record(team, usage.total_tokens, cost))
+        spawn(request, request.app.state.limiter.record(team, usage.total_tokens, cost, hold))
+
+    def give_back(request: Request, team: Team | None, hold: str) -> None:
+        """The request got no answer: free the money held for it."""
+        if team is not None and hold:
+            spawn(request, request.app.state.limiter.record(team, 0, 0, hold))
 
     def observe(
         request: Request,
@@ -318,7 +346,13 @@ def create_app(
 
         decision: Decision | None = None
         if team is not None:
-            decision = await request.app.state.limiter.admit(team)
+            cfg: TeamsConfig = request.app.state.teams
+            worst_case = cfg.max_cost_usd(
+                (model for _, model in router.plan(body.model)),
+                max_prompt_tokens(body.messages),
+                body.max_tokens or settings.budget_default_output_tokens,
+            )
+            decision = await request.app.state.limiter.admit(team, worst_case)
             if decision.degraded:
                 metrics.limiter_degraded.inc()
             if not decision.allowed:
@@ -330,18 +364,23 @@ def create_app(
                 status = 503 if decision.reason == "unavailable" else 429
                 raise GatewayError(status, message, "rate_limit_error", code, headers)
         lim_h = limit_headers(decision)
+        hold = decision.hold if decision else ""
 
         if body.stream:
             try:
                 chunks, trace = await router.stream(body)
             except (NoProviderAvailable, RequestRejected) as exc:
+                give_back(request, team, hold)
                 err = _failure(exc, lim_h)
                 observe(request, team, exc.trace, err.status_code, True, started)
                 return err
+            except BaseException:
+                give_back(request, team, hold)
+                raise
             observe(request, team, trace, 200, True, started)
             served_model = next(a.model for a in trace.attempts if a.outcome == "ok")
             return ClosingStreamingResponse(
-                _sse_body(request, team, chunks, body, served_model, trace.served_by or ""),
+                _sse_body(request, team, chunks, body, served_model, trace.served_by or "", hold),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", **trace_headers(trace), **lim_h},
             )
@@ -349,11 +388,15 @@ def create_app(
         try:
             resp, trace = await router.complete(body)
         except (NoProviderAvailable, RequestRejected) as exc:
+            give_back(request, team, hold)
             err = _failure(exc, lim_h)
             observe(request, team, exc.trace, err.status_code, False, started)
             return err
+        except BaseException:
+            give_back(request, team, hold)
+            raise
         observe(request, team, trace, 200, False, started)
-        settle(request, team, resp.provider, resp.model, resp.usage)
+        settle(request, team, resp.provider, resp.model, resp.usage, hold)
         # Serialise with pydantic-core (Rust) directly instead of dict -> json.dumps.
         return Response(
             resp.model_dump_json(),
@@ -368,6 +411,7 @@ def create_app(
         body: ChatCompletionRequest,
         served_model: str,
         provider: str,
+        hold: str,
     ) -> AsyncIterator[str]:
         cid = new_completion_id()
         usage: Usage | None = None
@@ -397,7 +441,7 @@ def create_app(
                     completion_tokens=completion,
                     total_tokens=prompt + completion,
                 )
-            settle(request, team, provider, served_model, usage)
+            settle(request, team, provider, served_model, usage, hold)
         yield "data: [DONE]\n\n"
 
     # Routes are matched in order. Nearly all traffic is chat, so try that one first.

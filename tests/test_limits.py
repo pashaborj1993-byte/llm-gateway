@@ -119,3 +119,55 @@ async def test_redis_down_fails_open_by_default():
         await RedisLimiter(dead).record(team(), 10, 0.1)  # must not raise
     finally:
         await dead.aclose()
+
+
+async def test_requests_in_flight_cannot_overspend_the_budget(redis):
+    """The case a check-then-charge budget gets wrong: everybody asks before anybody pays."""
+    limiters = [RedisLimiter(redis) for _ in range(4)]
+    t = team(requests_per_minute=60_000, burst=10_000, monthly_budget_usd=1)
+    decisions = await asyncio.gather(*(limiters[i % 4].admit(t, 0.05) for i in range(500)))
+    admitted = [d for d in decisions if d.allowed]
+    assert len(admitted) == 20
+    await asyncio.gather(*(limiters[0].record(t, 10, 0.05, d.hold) for d in admitted))
+    assert await limiters[0].spent_usd(t) == pytest.approx(1.0)
+
+
+async def test_what_a_request_did_not_use_goes_back_to_the_budget(redis):
+    lim = RedisLimiter(redis)
+    t = team(monthly_budget_usd=1)
+    first = await lim.admit(t, 0.9)
+    busy = await lim.admit(t, 0.9)
+    assert not busy.allowed and busy.reason == "budget"
+    assert busy.retry_after_s > 0  # it may fit once the first one has ended
+    await lim.record(t, 10, 0.05, first.hold)
+    second = await lim.admit(t, 0.9)
+    assert second.allowed
+    await lim.record(t, 0, 0, second.hold)  # failed: nothing to pay
+    too_big = await lim.admit(t, 0.96)
+    assert not too_big.allowed and too_big.retry_after_s == 0  # waiting won't help
+    assert await lim.spent_usd(t) == pytest.approx(0.05)
+
+
+async def test_hold_of_a_dead_gateway_expires(redis, monkeypatch):
+    monkeypatch.setattr("gateway.limits.HOLD_TTL_S", 0.1)
+    lim = RedisLimiter(redis)
+    t = team(monthly_budget_usd=1)
+    lost = await lim.admit(t, 1)
+    assert not (await lim.admit(t, 1)).allowed
+    await asyncio.sleep(0.15)
+    again = await lim.admit(t, 1)
+    assert again.allowed
+    await lim.record(t, 0, 0, lost.hold)  # late, already expired: must not be counted twice
+    assert not (await lim.admit(t, 1)).allowed
+
+
+async def test_cancelled_caller_does_not_lose_the_charges_of_others(redis):
+    lim = RedisLimiter(redis)
+    t = team()
+    first = asyncio.create_task(lim.record(t, 1, 0.25))
+    second = asyncio.create_task(lim.record(t, 1, 0.5))
+    await asyncio.sleep(0)
+    first.cancel()
+    await asyncio.gather(first, second, return_exceptions=True)
+    await asyncio.sleep(0.05)  # the batch is written about 10 ms after its first charge
+    assert await lim.spent_usd(t) == pytest.approx(0.75)

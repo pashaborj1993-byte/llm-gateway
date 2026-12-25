@@ -242,7 +242,7 @@ async def test_unknown_route_uses_the_error_shape():
 
 async def test_a_crash_is_a_json_500_without_details(logged):
     class Broken(RedisLimiter):
-        async def admit(self, team):
+        async def admit(self, team, max_cost_usd=0):
             raise RuntimeError("internal detail")
 
     app = create_app(

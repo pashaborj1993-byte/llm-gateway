@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 
 from opentelemetry import trace as otel_trace
 
-from gateway.breaker import CircuitBreaker
+from gateway.breaker import CircuitBreaker, Permit
 from gateway.config import Settings
 from gateway.providers import Provider, ProviderError
 from gateway.schemas import ChatCompletionRequest, ChatCompletionResponse, StreamChunk
@@ -134,8 +134,8 @@ class Router:
         req: ChatCompletionRequest,
         timeout_s: float,
         call: Callable[[Provider, ChatCompletionRequest], Awaitable[T]],
-    ) -> tuple[T, CircuitBreaker, RouteTrace]:
-        """Walk the plan until `call` succeeds. The caller tells the breaker about success."""
+    ) -> tuple[T, Permit, RouteTrace]:
+        """Walk the plan until `call` succeeds. The caller reports success on the permit."""
         trace = RouteTrace()
         deadline = time.monotonic() + self.s.total_timeout_s
 
@@ -143,46 +143,47 @@ class Router:
             breaker = self.breakers[provider.name]
             sub = req.model_copy(update={"model": model})
             for retry in range(self.s.retries_per_provider + 1):
-                if not breaker.allow():
+                permit = breaker.allow()
+                if permit is None:
                     trace.add(Attempt(provider.name, model, "skipped_open_circuit"))
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    breaker.release()
+                    permit.release()
                     raise NoProviderAvailable(trace)
                 started = time.perf_counter()
                 try:
                     async with asyncio.timeout(min(timeout_s, remaining)):
                         result = await call(provider, sub)
                 except TimeoutError:
-                    breaker.record_failure()
+                    permit.failure()
                     trace.add(Attempt(provider.name, model, "timeout", "timed out", _ms(started)))
                 except ProviderError as exc:
                     if exc.status in CREDENTIAL_ERRORS:
                         # Our key for this provider is bad, not the client's request. Trying
                         # again won't help, but another provider will.
                         log.error("%s refused the gateway's credentials", provider.name)
-                        breaker.record_failure()
+                        permit.failure()
                         trace.add(Attempt(provider.name, model, "error", str(exc), _ms(started)))
                         break
                     if not exc.retryable:
-                        breaker.record_success()  # the provider is healthy; the request is not
+                        permit.success()  # the provider is healthy; the request is not
                         trace.add(Attempt(provider.name, model, "rejected", str(exc), _ms(started)))
                         raise RequestRejected(exc, trace) from exc
-                    breaker.record_failure()
+                    permit.failure()
                     trace.add(Attempt(provider.name, model, "error", str(exc), _ms(started)))
                 except asyncio.CancelledError:
-                    breaker.release()
+                    permit.release()
                     raise
                 except Exception as exc:
                     # Usually a 200 with a body we can't parse, such as a proxy's HTML page.
                     log.exception("unexpected error from %s", provider.name)
-                    breaker.record_failure()
+                    permit.failure()
                     error = f"{provider.name}: unreadable response ({type(exc).__name__})"
                     trace.add(Attempt(provider.name, model, "error", error, _ms(started)))
                 else:
                     trace.add(Attempt(provider.name, model, "ok", None, _ms(started)))
-                    return result, breaker, trace
+                    return result, permit, trace
                 if retry < self.s.retries_per_provider:
                     pause = min(self._backoff(retry), max(0, deadline - time.monotonic()))
                     trace.backoff_s += pause
@@ -193,42 +194,42 @@ class Router:
     async def complete(
         self, req: ChatCompletionRequest
     ) -> tuple[ChatCompletionResponse, RouteTrace]:
-        resp, breaker, trace = await self._route(
+        resp, permit, trace = await self._route(
             req, self.s.request_timeout_s, lambda provider, sub: provider.complete(sub)
         )
-        breaker.record_success()
+        permit.success()
         return resp, trace
 
     async def stream(
         self, req: ChatCompletionRequest
     ) -> tuple[AsyncGenerator[StreamChunk], RouteTrace]:
         """Find a provider that produces a first chunk, then hand back the rest of its stream."""
-        (first, it), breaker, trace = await self._route(
+        (first, it), permit, trace = await self._route(
             req, self.s.first_token_timeout_s, _first_chunk
         )
         # A first token answers a half-open probe. Success is recorded only at the end of the
         # stream, so a provider that keeps breaking mid-answer still opens its circuit.
-        breaker.release()
-        return self._rest(first, it, breaker, trace.served_by or ""), trace
+        permit.release()
+        return self._rest(first, it, permit, trace.served_by or ""), trace
 
     @staticmethod
     async def _rest(
-        first: StreamChunk, it: AsyncIterator[StreamChunk], breaker: CircuitBreaker, provider: str
+        first: StreamChunk, it: AsyncIterator[StreamChunk], permit: Permit, provider: str
     ) -> AsyncGenerator[StreamChunk]:
         try:
             yield first
             async for chunk in it:
                 yield chunk
         except ProviderError:
-            breaker.record_failure()
+            permit.failure()
             raise
         except Exception as exc:
             log.exception("unexpected error in a stream from %s", provider)
-            breaker.record_failure()
+            permit.failure()
             message = f"unreadable response ({type(exc).__name__})"
             raise ProviderError(provider, message) from exc
         else:
-            breaker.record_success()
+            permit.success()
         finally:
             await _aclose(it)
 

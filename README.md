@@ -97,7 +97,7 @@ sequenceDiagram
 
     C->>G: POST /v1/chat/completions (Bearer gw-...)
     G->>G: hash key, find team
-    G->>R: ADMIT script: requests, tokens, budget
+    G->>R: ADMIT script: requests, tokens, budget (hold the highest likely cost)
     R-->>G: allowed, remaining
     alt circuit for Provider 1 closed
         G->>P1: request (timeout)
@@ -108,7 +108,7 @@ sequenceDiagram
     G->>P2: request with P2's default model
     P2-->>G: answer + token usage
     G-->>C: 200 + X-Gateway-Provider: P2, X-Gateway-Fallback: true
-    G-)R: RECORD script: tokens used, cost (after the response, batched per team)
+    G-)R: RECORD script: tokens used, real cost, release hold (after the response, batched per team)
 ```
 
 **Design choices**
@@ -118,6 +118,7 @@ sequenceDiagram
 | OpenAI-compatible API | Teams switch by changing a base URL; no new SDK |
 | No per-request state in the process | Any copy can serve any request, so scaling out is just adding copies |
 | One Lua script per check | Atomic across copies, one round trip, Redis's clock instead of each host's |
+| Budget held before the answer, settled after | Checking first and charging later lets every request in flight pass the same check |
 | Tokens charged after the answer | The real count is only known then; the bucket may go into debt and block the next call |
 | Circuit breakers per instance | No Redis call on the hot path; each copy learns about an outage within a few requests |
 | Fallback on 401 and 403 from a provider | That is the gateway's own key failing, not the client's |
@@ -192,7 +193,8 @@ The chain in `GATEWAY_PROVIDERS` is tried in order. For each request:
 2. **Skip what is down.** Each provider has a circuit breaker. After
    `GATEWAY_BREAKER_FAILURE_THRESHOLD` failures in a row it opens and the provider is skipped
    with no network call, so failover is instant. After the cooldown one probe request is let
-   through to test it.
+   through to test it. Results of requests that started before the circuit changed state are
+   ignored, so one slow success can't close it early.
 3. **Retry what is worth retrying.** Timeouts, connection errors, 408, 409, 429 and 5xx are
    retried with jittered exponential backoff, then the next provider is tried.
 4. **Don't retry bad requests.** A 400 means the request itself is wrong. Every provider
@@ -256,7 +258,12 @@ pricing:                         # USD per million tokens, matched by longest pr
 - **Tokens per minute** is charged after the answer, when the real count is known. A big
   answer can push the bucket below zero, which blocks the team until it refills.
 - **Budgets** are counted in integer micro-dollars per team per calendar month (UTC), using
-  the `pricing` table and the token usage each provider reports.
+  the `pricing` table and the token usage each provider reports. When a request is admitted,
+  the most it is likely to cost is **held** (a high guess for the prompt, plus `max_tokens` of
+  output, at the price of the dearest model in the chain). When it ends, the hold is swapped
+  for the real cost in one atomic step, so requests running at the same time can't all spend
+  the same last dollar. A failed request gives its hold back, and a hold left behind by a
+  crashed gateway expires after 10 minutes.
 
 Over a limit, the gateway answers `429` with the OpenAI error shape, a `Retry-After` header
 and one of the codes `rate_limit_exceeded`, `tokens_rate_limit_exceeded` or
@@ -393,6 +400,7 @@ All settings are environment variables. See [`.env.example`](.env.example).
 | `GATEWAY_REDIS_URL` | `redis://localhost:6379/0` | Shared state for limits and budgets |
 | `GATEWAY_REDIS_TIMEOUT_MS` | `50` | Timeout for each Redis call |
 | `GATEWAY_RATE_LIMIT_FAIL_OPEN` | `true` | Serve requests if Redis is down |
+| `GATEWAY_BUDGET_DEFAULT_OUTPUT_TOKENS` | `4096` | Output length to hold budget for when a request has no `max_tokens` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | | Turns tracing on, e.g. `http://jaeger:4318` |
 | `GATEWAY_MAX_BODY_BYTES` | `10485760` | Larger requests get a 413 |
 | `GATEWAY_LOG_LEVEL` | `INFO` | `WARNING` turns the per-request lines off |
@@ -449,8 +457,12 @@ curl -s $URL/readyz
 - **`/metrics`, `/readyz` and `/v1/providers` need no key.** They show team ids, provider names
   and traffic, not content. Keep them off the public internet.
 - **TLS is not included.** Run the gateway behind a load balancer or proxy that has it.
-- **Budgets are checked before a request and charged after it**, so requests already in flight
-  can take a team slightly over.
+- **Send `max_tokens` if a budget must be strict.** Without it, the gateway holds money for
+  `GATEWAY_BUDGET_DEFAULT_OUTPUT_TOKENS` of output, and a longer answer can take a team over by
+  the difference. A stream that runs for more than 10 minutes also loses its hold early. While
+  Redis is down and limits fail open, budgets are not checked at all.
+- **A retried attempt may still be billed by the provider** (for example after a timeout). The
+  gateway only knows the usage of the answer it received, so it charges only for that one.
 - **Provider keys** come only from the environment, are held as secrets that don't print, and
   the container runs as a non-root user.
 
